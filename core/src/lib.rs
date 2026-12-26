@@ -1,0 +1,12 @@
+pub mod art;
+pub mod districts;
+pub mod economy;
+pub mod power;
+pub mod figures;
+pub mod storage;
+pub mod lang;
+pub mod letter;
+pub mod menu;
+pub mod painting;
+pub mod png;
+pub mod canvas;

@@ -1,0 +1,21 @@
+# Changelog
+
+## 0.4.2
+
+- **The mod speaks 13 languages**, the same ones as the game, and follows the language the game is set to.
+- District and shop names come from the game, in the player's language.
+- The rig name keyboard has the letters of each language.
+- The whole project is now in English: code, comments, files and page.
+- The mod's file is now `bitvice.asi`. Delete the old files before updating: see [Update from 0.4.1](README.md#update-and-remove). Your mining stays in your saves.
+
+## 0.4.1
+
+First public version.
+
+- **Power by district:** each home carries a certain load, with its own price and outages.
+- **Breaker:** too much load shuts down everything in the home. Reset it at the rig, at the risk of burning a card.
+- **Burned cards:** it happens suddenly, more often when a card is hot or worn.
+- **Repairs at the shop:** pay when you leave the card and collect it at the same shop.
+- **Rigs with a name and an address** in BitVice.
+- **3D graphics cards** inside the rig.
+- **Box up from the phone** the rig of an apartment that got locked.
