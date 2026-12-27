@@ -2,7 +2,7 @@
 
 ![BitVice: bitcoin mining inside GTA VI](docs/images/cover.jpg)
 
-![version 0.4.2](https://img.shields.io/badge/version-0.4.2-f7931a?style=for-the-badge)
+![version 0.4.3](https://img.shields.io/badge/version-0.4.3-f7931a?style=for-the-badge)
 ![GTA VI 1.0.2.1](https://img.shields.io/badge/GTA_VI-1.0.2.1-5b1a73?style=for-the-badge)
 ![VISE 0.9.8](https://img.shields.io/badge/VISE-0.9.8-5b1a73?style=for-the-badge)
 ![13 languages](https://img.shields.io/badge/languages-13-5b1a73?style=for-the-badge)
@@ -45,12 +45,12 @@ Offline story mode only.
 ## Install
 
 1. **Close the game** and back up your save folder.
-2. Download `BitVice-0.4.2.zip` from [Releases](https://github.com/pdkomito/bitvice-gta6/releases/latest).
+2. Download `BitVice-0.4.3.zip` from [Releases](https://github.com/pdkomito/bitvice-gta6/releases/latest).
 3. Open your VISE folder, the one with `vise_core.dll`.
 4. Extract the ZIP there and let it merge the `plugins` and `mods` folders. You should have `plugins/bitvice.asi` and eight `bitvice_card_*` files in `mods/stream/addon`.
 5. Start the game and load a save.
 
-**Did it work?** `vise.log`, in the same folder, has the line `bitvice: version 0.4.2 loaded`, and the BitVice app is on the phone.
+**Did it work?** `vise.log`, in the same folder, has the line `bitvice: version 0.4.3 loaded`, and the BitVice app is on the phone.
 
 Coming from 0.4.1? Read [Update and remove](#update-and-remove) first.
 

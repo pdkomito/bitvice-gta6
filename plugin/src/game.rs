@@ -2,8 +2,8 @@
 
 use crate::prompts::{distance, Target, Prompts, Wanted};
 use crate::pocket::{Opened, Pocket};
-use crate::phone::{Lowering, Locks};
-use crate::controls::{PHONE, DISABLE};
+use crate::phone::{HomeIcon, Lowering, Locks};
+use crate::controls::{ARROWS, PHONE, DISABLE};
 use crate::typing::Typing;
 use crate::icons::Icons;
 use crate::shops::Shops;
@@ -14,7 +14,7 @@ use crate::bridge::{mm3_64, Id, Image, Bridge, Save, DELIVERY, V3};
 use crate::keys::{Key, Keys, COUNT};
 use crate::language::Language;
 use crate::screen::{Scene, Display};
-use crate::glass::{Route, Glass};
+use crate::glass::{in_hand, Route, Glass};
 use bitvice_core::districts::district;
 use bitvice_core::economy::{Event, State, Spot, Status, MODELS};
 use bitvice_core::figures::app_icon;
@@ -103,6 +103,8 @@ pub struct Mod {
     /// The symbol on the glass: when the app opened and when the symbol appeared.
     splash: Option<(f64, Option<f64>)>,
     locks: Locks,
+    /// The app's icon on the phone's home screen.
+    home: HomeIcon,
     glass: Glass,
     lowering: Option<Lowering>,
     /// How many times the player pressed Back inside the app, and the last one.
@@ -165,6 +167,7 @@ impl Mod {
             phone: false,
             splash: None,
             locks: Locks::default(),
+            home: HomeIcon::default(),
             glass: Glass::default(),
             lowering: None,
             back_presses: (0, 0.0),
@@ -583,10 +586,8 @@ impl Mod {
         if let Some(a) = self.app {
             self.p.app_on_screen(a, false);
         }
-        if self.back_presses.0 > 0 {
-            let held_back = self.locks.back_presses_held(&self.p);
-            self.p.log_line(&format!("BitVice closed: {} Back from the player, {held_back:?} taken from the phone by VISE", self.back_presses.0));
-        }
+        let held_back = self.locks.back_presses_held(&self.p);
+        self.p.log_line(&format!("BitVice closed: {} Back from the player, {held_back:?} taken from the phone by VISE", self.back_presses.0));
         self.locks.release_soon(self.now);
     }
 
@@ -597,6 +598,13 @@ impl Mod {
         }
         self.is_releasing = false;
         self.clock = None;
+        self.leave_icon();
+    }
+
+    /// The phone's Accept belongs to the game again.
+    fn leave_icon(&mut self) {
+        self.home.look(&self.p, None, 0);
+        self.locks.watch_icon(&self.p, false);
     }
 
     // The world --------------------------------------------------------------------------------------------------------
@@ -684,10 +692,27 @@ impl Mod {
                 self.close();
                 self.locks.release(&self.p);
             }
+            self.leave_icon();
             return;
         }
+        let was_highlighted = self.home.is_ours();
+        let is_highlighted = self.home.look(&self.p, self.p.home_screen().as_ref(), a);
+        if is_highlighted && !was_highlighted {
+            self.keys.verify(&self.p, self.now);
+        }
         // Asking uses up the request: one that arrives with something else open is not left for later.
-        if self.p.app_opened(a) && self.idle() {
+        let mut opened_by = self.p.app_opened(a).then_some("VISE");
+        if self.locks.watch_icon(&self.p, is_highlighted && self.idle()) {
+            opened_by = Some("the icon");
+        }
+        if self.idle() && !self.is_releasing {
+            let down = self.keys.down(&self.p, self.now);
+            if self.home.is_pressed(down) && opened_by.is_none() && in_hand(&self.p, who) {
+                opened_by = Some("the key, with the icon forgotten by VISE");
+            }
+        }
+        if let Some(way) = opened_by.filter(|_| self.idle()) {
+            self.home.did_open();
             self.p.app_dot(a, false);
             self.p.app_on_screen(a, true);
             self.phone = true;
@@ -699,7 +724,7 @@ impl Mod {
             self.open(Screen::Phone, pos);
             self.splash = Some((self.now, None));
             let [open, back, reminders] = self.locks.held().map(|t| if t { "locked" } else { "free" });
-            self.p.log_once(6, &format!("BitVice open; VISE's fixed place {:?}; on the phone, open {open}, back {back} and reminders {reminders}", self.p.phone_glass()));
+            self.p.log_line(&format!("BitVice open, by {way}; VISE's fixed place {:?}; on the phone, open {open}, back {back} and reminders {reminders}", self.p.phone_glass()));
         }
         if self.on_phone() {
             self.glass.tend(&self.p, self.now, who, pos);
@@ -786,6 +811,9 @@ impl Mod {
             if !(on_phone && a == PHONE) {
                 self.p.disable_control(a);
             }
+        }
+        if on_phone {
+            ARROWS.iter().for_each(|a| self.p.disable_control(*a));
         }
         let is_writing = matches!(self.menu.screen(), Some(Screen::PhoneName(_)));
         if is_writing && self.keys.typing.is_none() {

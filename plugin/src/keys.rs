@@ -220,9 +220,8 @@ impl Keys {
         self.release || self.pressed.iter().any(Option::is_some)
     }
 
-    /// The presses of this frame, with repeat for whoever holds a key.
-    pub fn update(&mut self, p: &Bridge, now: f64) -> [bool; COUNT] {
-        let mut output = [false; COUNT];
+    /// The keys and buttons that are down now.
+    pub fn down(&mut self, p: &Bridge, now: f64) -> [bool; COUNT] {
         let front = (p.outside.in_front)();
         let button = |t: u8| self.typing.is_none_or(|is_typing| !is_text(t, is_typing));
         let keyboard: [bool; COUNT] = std::array::from_fn(|i| front && self.bound[i].iter().any(|t| button(*t) && (p.outside.key)(*t)));
@@ -250,7 +249,13 @@ impl Keys {
         if buttons != 0 && pad_counts {
             self.pad = true;
         }
-        let pressed_now: [bool; COUNT] = std::array::from_fn(|i| keyboard[i] || pad_counts && buttons & ACTIONS[i].button != 0);
+        std::array::from_fn(|i| keyboard[i] || pad_counts && buttons & ACTIONS[i].button != 0)
+    }
+
+    /// The presses of this frame, with repeat for whoever holds a key.
+    pub fn update(&mut self, p: &Bridge, now: f64) -> [bool; COUNT] {
+        let mut output = [false; COUNT];
+        let pressed_now = self.down(p, now);
         if self.release {
             self.release = pressed_now.contains(&true);
             return output;

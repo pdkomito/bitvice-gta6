@@ -95,11 +95,34 @@ pub mod screen {
     pub const MAP_SPRITE_ADD: usize = 63;
     pub const PICTURE_RGBA: usize = 71;
     pub const TEXT_CLEAR: usize = 75;
+    pub const PHONE_SCREEN_STATE: usize = 76;
     pub const PHONE_OVERLAY_SET: usize = 77;
     pub const TEXT_OVERRIDE: usize = 87;
     pub const PHONE_SELECT_WATCH: usize = 88;
     pub const PHONE_SELECT_POLL: usize = 89;
     pub const PHONE_APP_DOT: usize = 92;
+}
+
+/// What VISE knows of the phone's home screen (`vise_gameui_phone_state_v1`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HomeScreen {
+    pub size: u32,
+    pub is_open: u32,
+    pub is_filling: u32,
+    pub is_covered: u32,
+    pub app: u32,
+    pub kind: u32,
+    /// The highlighted icon and its place; zero and -1 when VISE does not know.
+    pub tile: u32,
+    pub slot: i32,
+    /// How many times the icons were filled, taken away and changed in any way.
+    pub fills: u64,
+    pub clears: u64,
+    pub changes: u64,
+    pub owner: u32,
+    pub reserved: u32,
+    pub label: [u8; 64],
 }
 
 /// A figure for a map icon (`vise_gameui_map_sprite_v1`). What is not used goes as zero.
@@ -604,6 +627,14 @@ impl Bridge {
         let mut n = 0;
         f(ctx, &mut n) == 0 && n != 0
     }
+    /// The phone's home screen, while it is open.
+    pub fn home_screen(&self) -> Option<HomeScreen> {
+        let (ctx, f) = self.from_table(screen::PHONE_SCREEN_STATE)?;
+        let f: extern "C" fn(*mut c_void, *mut HomeScreen) -> i32 = unsafe { std::mem::transmute(f) };
+        let mut s: HomeScreen = unsafe { std::mem::zeroed() };
+        s.size = std::mem::size_of::<HomeScreen>() as u32;
+        (self.succeeded("phone_screen_state", f(ctx, &mut s)) && s.is_open != 0).then_some(s)
+    }
     /// While on, the phone's home screen does not get this button press: it belongs to the mod's screen. Every "on"
     /// needs an "off", or the phone stops responding.
     pub fn phone_lock(&self, keypress: u32, on: bool) -> bool {
@@ -775,6 +806,7 @@ mod tests {
         assert_eq!(offset_of!(UiTable, f), 24);
         // The last function of the table the mod uses, counted in the header of VISE 0.9.8.
         assert_eq!(offset_of!(UiTable, f) + 8 * screen::PHONE_APP_DOT, 760);
+        assert_eq!((size_of::<HomeScreen>(), offset_of!(HomeScreen, tile), offset_of!(HomeScreen, fills), offset_of!(HomeScreen, label)), (128, 24, 32, 64));
         assert_eq!(offset_of!(Host, invoke_native), 64);
         assert_eq!(size_of::<PluginInfo>(), 56);
     }

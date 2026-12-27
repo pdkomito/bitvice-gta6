@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.3
+
+- **BitVice opens every time on the phone.** After closing the app, the icon could stop answering until the phone was put away.
+- The arrows used inside the app no longer move the phone's home screen underneath.
+- `vise.log` says which icon the phone highlights and how the app was opened.
+
 ## 0.4.2
 
 - **The mod speaks 13 languages**, the same ones as the game, and follows the language the game is set to.

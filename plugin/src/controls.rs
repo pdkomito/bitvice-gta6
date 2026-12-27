@@ -2,6 +2,10 @@
 
 pub const PHONE: u32 = 0x4CF8_71D0;
 
+/// INPUT_GAME_MENU_UP, DOWN, LEFT and RIGHT: with the app open on the phone, they would move the highlight of the home
+/// screen underneath, and the app would close with another icon highlighted.
+pub const ARROWS: [u32; 4] = [0x911C_B09E, 0x4403_F97F, 0xAD7F_CC5B, 0x65F9_EC5B];
+
 #[rustfmt::skip]
 pub const DISABLE: [u32; 40] = [
     0x4CF871D0, 0x0F39B3D4, 0x972F8D1E, 0xE8342FF2, 0x580C4473, 0xF1301666, 0xAC4BD4F1, 0xD9D0E1C0,

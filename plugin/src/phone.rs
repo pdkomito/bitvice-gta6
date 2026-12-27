@@ -1,6 +1,7 @@
 //! The game's phone while the mod's app is open: the button presses it must not receive, and how to put it away.
 
-use crate::bridge::{Id, Bridge};
+use crate::bridge::{HomeScreen, Id, Bridge};
+use crate::keys::{Key, COUNT};
 
 /// What the phone's home screen (SCRN_HomeScreen) does with Accept, with Back and with the Reminders key:
 /// LaunchFocusedApp, TEMP_EXIT_SCREEN and LaunchSuggestionsView.
@@ -17,11 +18,13 @@ const SLACK: f64 = 0.25;
 pub struct Locks {
     held: [bool; 3],
     release_at: Option<f64>,
+    /// Accept is locked because of the highlighted icon, with the app still closed.
+    on_icon: bool,
 }
 
 impl Locks {
     pub fn hold(&mut self, p: &Bridge) {
-        self.release_at = None;
+        (self.release_at, self.on_icon) = (None, false);
         for (held, keypress) in self.held.iter_mut().zip(PRESSES) {
             *held = *held || p.phone_lock(keypress, true);
         }
@@ -38,6 +41,26 @@ impl Locks {
             self.release(p);
         }
     }
+    /// With the app closed and its icon highlighted, Accept is already the mod's: VISE only opens the app while it
+    /// knows which icon is highlighted, and the lock takes the press before it looks at that. True when the player
+    /// pressed it.
+    pub fn watch_icon(&mut self, p: &Bridge, is_highlighted: bool) -> bool {
+        // What the app held goes first.
+        if self.release_at.is_some() || self.held[OPEN] && !self.on_icon {
+            return false;
+        }
+        if is_highlighted && !self.on_icon {
+            self.held[OPEN] = p.phone_lock(PRESSES[OPEN], true);
+            self.on_icon = self.held[OPEN];
+            // What was counted before is not from now.
+            p.held_presses(PRESSES[OPEN]);
+            return false;
+        }
+        if !is_highlighted && std::mem::take(&mut self.on_icon) {
+            self.release_one(p, OPEN);
+        }
+        self.on_icon && p.held_presses(PRESSES[OPEN]).is_some_and(|n| n > 0)
+    }
     fn release_one(&mut self, p: &Bridge, which: usize) {
         if std::mem::take(&mut self.held[which]) {
             p.phone_lock(PRESSES[which], false);
@@ -48,7 +71,7 @@ impl Locks {
         self.release_one(p, BACK);
     }
     pub fn release(&mut self, p: &Bridge) {
-        self.release_at = None;
+        (self.release_at, self.on_icon) = (None, false);
         self.release_one(p, OPEN);
         self.release_one(p, BACK);
         self.release_one(p, REMINDERS);
@@ -56,6 +79,64 @@ impl Locks {
     /// How many Back presses VISE took from the phone since the last question.
     pub fn back_presses_held(&self, p: &Bridge) -> Option<u32> {
         self.held[BACK].then(|| p.held_presses(PRESSES[BACK])).flatten()
+    }
+}
+
+/// Lines about the home screen in the log, in a whole session.
+const LINES: u32 = 80;
+
+/// The app's icon on the phone's home screen. VISE says which icon is highlighted, but it forgets it without the
+/// highlight having moved: then the icon stays highlighted for the player and Accept does nothing. The mod remembers
+/// the last answer until another icon comes, or until the player leaves the home screen.
+#[derive(Default)]
+pub struct HomeIcon {
+    is_ours: bool,
+    /// Icon, place and fillings of the last answer.
+    seen: Option<(u32, i32, u64)>,
+    /// Back or Reminders was pressed: the home screen may not be there anymore.
+    has_left: bool,
+    was_down: bool,
+    lines: u32,
+}
+
+impl HomeIcon {
+    pub fn is_ours(&self) -> bool {
+        self.is_ours
+    }
+
+    /// Every frame with the phone open and, with it closed, only to forget. True while the icon is highlighted.
+    pub fn look(&mut self, p: &Bridge, screen: Option<&HomeScreen>, app: u32) -> bool {
+        let answer = screen.map(|s| (s.tile, s.slot, s.fills));
+        if answer != self.seen {
+            if self.lines < LINES {
+                self.lines += 1;
+                p.log_line(&match answer {
+                    Some((tile, slot, fills)) => format!("phone: home screen {fills}, icon {tile:08X} highlighted at {slot}{}", if tile == app { ", BitVice" } else { "" }),
+                    None => "phone: no home screen".into(),
+                });
+            }
+            let is_same_screen = matches!((answer, self.seen), (Some(a), Some(b)) if a.2 == b.2);
+            self.is_ours &= is_same_screen;
+            if let Some((tile, ..)) = answer.filter(|a| a.0 != 0) {
+                (self.is_ours, self.has_left) = (tile == app, false);
+            }
+            self.seen = answer;
+        }
+        self.is_ours
+    }
+
+    /// With the app closed, what the keys say: true for an Accept that will reach nobody, because VISE has forgotten
+    /// the icon and with that it takes the phone's Select away.
+    pub fn is_pressed(&mut self, down: [bool; COUNT]) -> bool {
+        self.has_left |= down[Key::Back as usize] || down[Key::Alt as usize];
+        let accept = down[Key::Accept as usize];
+        let was_down = std::mem::replace(&mut self.was_down, accept);
+        accept && !was_down && self.is_ours && !self.has_left && self.seen.is_some_and(|s| s.0 == 0)
+    }
+
+    /// The app opened: the keys pressed from here on are not for the home screen.
+    pub fn did_open(&mut self) {
+        (self.has_left, self.was_down) = (false, true);
     }
 }
 

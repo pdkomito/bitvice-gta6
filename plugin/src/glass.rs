@@ -77,6 +77,11 @@ fn look_up(p: &Bridge, model: u64) -> Option<(Id, usize)> {
     (0..LOOKUPS.len()).find_map(|i| p.with_the_player(who, i).filter(|h| p.model_of(*h) == model).map(|h| (h, i)))
 }
 
+/// The player has the phone in hand.
+pub fn in_hand(p: &Bridge, who: Id) -> bool {
+    look_up(p, p.phone_model(who)).is_some()
+}
+
 impl Panel {
     /// The device shows the game's screen again. False while it is not known where it is.
     fn give_back(&mut self, p: &Bridge) -> bool {

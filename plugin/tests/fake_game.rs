@@ -94,6 +94,8 @@ struct Style {
     screen: i32,
     /// vise-vfs is on: the game has the graphics cards as objects.
     in_3d: bool,
+    /// The phone moves its highlight even with the arrows of the menu disabled.
+    arrows_leak: bool,
 }
 
 /// An interior: number, name, center and meters to the wall.
@@ -176,6 +178,16 @@ struct Game {
     phone: bool,
     launched: bool,
     app: u32,
+    /// The icon the phone highlights, which one VISE thinks it is (0 when it forgot), and whether Accept works on it.
+    highlight: u32,
+    known: u32,
+    selectable: bool,
+    /// How many times the phone filled its home screen, and the game's apps opened from it.
+    fills: u64,
+    others_opened: usize,
+    /// Actions disabled in this frame, and the arrows of the frame before.
+    off: Vec<u32>,
+    arrows: [bool; 2],
     point: bool,
     about: i32,
     locks: HashMap<u32, i32>,
@@ -218,6 +230,9 @@ const PHONE_MODEL: u64 = 0x27FF_07A6_69B1_98F4;
 const OPEN: u32 = 0xE15D_E0A1;
 const LEAVE: u32 = 0xDE4D_21CB;
 const REMINDERS: u32 = 0x42AB_4B87;
+/// BitVice's icon on the phone's home screen, and the one above it: an app the game does not let open.
+const APP: u32 = 77;
+const FADED: u32 = 0x5E18_DE2B;
 /// Two of the texts that tell which language the game is in.
 const SHOWER: u32 = 0x5181_EBCA;
 const GAME_WORD: u32 = 0xA08A_BCF1;
@@ -261,6 +276,30 @@ impl Game {
 
     fn lock(&self, keypress: u32) -> bool {
         self.locks.get(&keypress).is_some_and(|n| *n > 0) && !self.manner.lock_leaks
+    }
+
+    /// The home screen opens with the highlight on an icon.
+    fn open_phone(&mut self, icon: u32) {
+        self.phone = true;
+        self.fills += 1;
+        self.move_to(icon);
+    }
+    /// The highlight goes to another icon, and VISE hears about it.
+    fn move_to(&mut self, icon: u32) {
+        (self.highlight, self.known, self.selectable) = (icon, icon, icon != FADED);
+    }
+    /// Accept on the home screen: the lock takes it first; then VISE, if it knows the icon; what is left is the game's.
+    fn phone_accept(&mut self) {
+        if !self.phone || !self.selectable {
+            return;
+        }
+        if self.lock(OPEN) {
+            *self.held_back.entry(OPEN).or_default() += 1;
+        } else if self.known == APP {
+            self.launched = true;
+        } else if self.highlight != APP {
+            self.others_opened += 1;
+        }
     }
 
     /// Back reached the phone's home screen.
@@ -500,6 +539,7 @@ impl Game {
             0xF863_0943_0166_4992 => {
                 pending(3);
                 self.disabled += 1;
+                self.off.push(a[1] as u32);
             }
             0xE374_C7EB_3033_87C6 => self.order = a[0] as i32,
             0x045C_4FA1_175D_A798 => {
@@ -668,8 +708,19 @@ impl Game {
         if self.back_at.iter().any(|t| *t == q) {
             self.phone_back();
         }
-        // On the home screen, with BitVice highlighted, Accept opens it.
-        self.launched |= self.phone && !self.lock(OPEN) && self.open_at.contains(&q);
+        if self.open_at.contains(&q) {
+            self.phone_accept();
+        }
+        // The icon above BitVice is of an app the game does not let open.
+        let arrows = KEYS.with_borrow(|t| [t[TOP as usize], t[BOTTOM as usize]]);
+        let off = std::mem::take(&mut self.off);
+        for (i, action, icon) in [(0, 0x911C_B09E, FADED), (1, 0x4403_F97F, APP)] {
+            let works = self.manner.arrows_leak || !off.contains(&action);
+            if self.phone && works && arrows[i] && !self.arrows[i] && self.highlight != icon {
+                self.move_to(icon);
+            }
+        }
+        self.arrows = arrows;
         self.back_at.retain(|t| *t > q);
         self.open_at.retain(|t| *t > q);
         for (_, model, pos) in self.incoming.iter().filter(|v| v.0 <= q) {
@@ -751,6 +802,15 @@ impl Game {
         [OPEN, LEAVE, REMINDERS].map(|t| self.locks.get(&t).copied().unwrap_or(0))
     }
 
+    /// With the app closed and its icon highlighted on the phone, Accept is the mod's: that lock, and no other.
+    fn waits_on_icon(&self) -> bool {
+        self.phone && self.highlight == APP && self.held() == [1, 0, 0]
+    }
+    /// What was left stuck with the phone still open on BitVice's icon.
+    fn leftovers_on_icon(&self) -> Vec<String> {
+        assert!(self.waits_on_icon(), "{:?}", self.held());
+        self.leftovers().into_iter().filter(|s| !s.starts_with("lock E15DE0A1")).collect()
+    }
     /// Nothing of the mod was left stuck in the game.
     fn leftovers(&self) -> Vec<String> {
         let mut v = Vec::new();
@@ -790,9 +850,19 @@ extern "C" fn app_add(ctx: *mut c_void, _: *const i8, _: *const i8, icon: u64, w
     if !j(ctx).images.contains_key(&icon) {
         j(ctx).errors.push("app without an icon".into());
     }
-    j(ctx).app = 77;
-    unsafe { *who = 77 };
+    j(ctx).app = APP;
+    unsafe { *who = APP };
     7
+}
+extern "C" fn home_screen(ctx: *mut c_void, s: *mut HomeScreen) -> i32 {
+    let (s, game) = (unsafe { &mut *s }, j(ctx));
+    if s.size != 128 {
+        game.errors.push(format!("home screen of {} bytes", s.size));
+        return 1;
+    }
+    (s.is_open, s.fills) = (game.phone as u32, game.fills);
+    (s.tile, s.slot) = if game.phone && game.known != 0 { (game.known, if game.known == APP { 14 } else { 10 }) } else { (0, -1) };
+    0
 }
 extern "C" fn opened(ctx: *mut c_void, n: *mut i32) -> i32 { unsafe { *n = j(ctx).phone as i32 }; 0 }
 extern "C" fn glass(_: *mut c_void, x: *mut f32, y: *mut f32, w: *mut f32, h: *mut f32) -> i32 {
@@ -934,6 +1004,7 @@ fn ui_table(t: &mut UiTable) -> bool {
         (PHONE_SCREEN_RECT, glass as *const () as usize), (PHONE_APP_POLL, app_poll as *const () as usize), (SAVE_DATA_GET, save_get as *const () as usize),
         (SAVE_DATA_SET, save_set as *const () as usize), (TEXT_OVERRIDE, overrides_text as *const () as usize), (TEXT_CLEAR, restores_text as *const () as usize),
         (PHONE_SELECT_POLL, held_back as *const () as usize), (PICTURE_RGBA, image as *const () as usize), (PHONE_OVERLAY_SET, about as *const () as usize),
+        (PHONE_SCREEN_STATE, home_screen as *const () as usize),
         (PHONE_SELECT_WATCH, lock as *const () as usize), (PHONE_APP_DOT, point as *const () as usize),
         (MAP_SPRITE_ADD, map_figure as *const () as usize), (MAP_STYLE_ADD, map_style as *const () as usize), (TEXT_KEY, text_key as *const () as usize),
     ] {
@@ -985,8 +1056,9 @@ impl Session {
             frame: 0, player: None, heading: 0.4, interior: 0, minutes: 600, objects: vec![], incoming: vec![], next: 100, erased_count: vec![],
             wallet: 200_000, bank: 0, debits: vec![], no_buckme: false, bills: vec![], refuse_bill: false, refuse_objects: false, lag: 7, dots: vec![], icons: vec![], on_map: [0; 2], map_refuses: 0, images: HashMap::new(), contents: HashMap::new(),
             worst_loose: 0, saves: HashMap::new(), failed_name: "", generation: 1, present: 0, phone: false, launched: false, app: 0,
+            highlight: APP, known: APP, selectable: true, fills: 0, others_opened: 0, off: vec![], arrows: [false; 2],
             point: false, about: 0, locks: HashMap::new(), events: vec![], log_text: vec![], disabled: 0, errors: vec![],
-            manner: Style { no_object: false, model: PHONE_MODEL, lowers: 1, lock_leaks: false, lookup: 0, other_thing: false, arrives: 0, screen: MOD_SCREEN, in_3d: false },
+            manner: Style { no_object: false, model: PHONE_MODEL, lowers: 1, lock_leaks: false, lookup: 0, other_thing: false, arrives: 0, screen: MOD_SCREEN, in_3d: false, arrows_leak: false },
             opened_since: None, hidden_until: 0, heavy_calls: vec![], sluggish: None,
             rooms: vec![(555, 0x6F88_FAD2_9161_0126, GARAGE, 11.0), (77, 0x7777, SHOP, 9.0), (88, 0x8888, ACPC, 9.0), (666, 0x6666, HOUSE, 8.0), (321, 0x3210, FORBIDDEN, 8.0)],
             hand: None, order: 0, draws: vec![], draws_before: vec![], target: 0, panel: None, in_panel: vec![], placed: 0, deliveries: 0,
@@ -1036,7 +1108,7 @@ impl Session {
             self.m.update(1.0 / 30.0);
             // The same frame again, as VISE does with several scripts: it must not count twice.
             self.m.update(0.0);
-            let is_free = self.game.held() == [0; 3] || self.m.screen().is_some_and(Screen::on_phone);
+            let is_free = self.game.held() == [0; 3] || self.game.waits_on_icon() || self.m.screen().is_some_and(Screen::on_phone);
             self.stuck = if is_free { 0 } else { self.stuck + 1 };
         }
     }
@@ -1096,7 +1168,7 @@ impl Session {
         panic!("the symbol does not leave the glass");
     }
     fn tap_app(&mut self) {
-        self.game.phone = true;
+        self.game.open_phone(APP);
         self.frames(5);
         self.game.launched = true;
         self.frames(3);
@@ -2082,6 +2154,132 @@ fn by_pad() {
     p.correct();
 }
 
+/// In the game of 26 December: the first opening worked, and after closing the app the icon did nothing anymore. VISE
+/// forgets which icon is highlighted, and without knowing it, it leaves Accept to the game.
+#[test]
+fn the_app_opens_again_with_the_phone_in_hand() {
+    let mut p = Session::new();
+    p.seconds(1.0);
+    p.build_up();
+    p.open_on_phone();
+    for n in 0..3 {
+        p.key(BACK);
+        p.seconds(1.0);
+        assert_eq!((p.m.screen(), p.game.phone), (None, true), "Back closes the app and not the phone");
+        p.game.known = [0, APP, 0][n];
+        p.frames(3);
+        p.key(ENTER);
+        p.frames(3);
+        assert_eq!(p.m.screen(), Some(Screen::Phone), "opening {}", n + 2);
+        p.wait_for_symbol();
+    }
+    p.paint();
+    p.put_phone_away();
+    p.seconds(1.0);
+    assert_eq!(p.game.leftovers(), [""; 0]);
+    assert_eq!(p.log_text("BitVice open, by the"), 3, "{:#?}", p.game.log_text);
+    // One more came from placing the first rig.
+    assert_eq!((p.log_text("BitVice open, by"), p.log_text("BitVice closed")), (5, 5));
+    p.correct();
+}
+
+/// Without the highlight, VISE also takes away the phone's Select: the press never becomes an opening.
+#[test]
+fn the_app_opens_even_with_select_gone() {
+    let mut p = Session::new();
+    save_keys(&[(0x43DB_F61F, 0x20, 1)]);
+    p.seconds(1.0);
+    p.build_up();
+    p.game.open_phone(APP);
+    p.seconds(1.0);
+    (p.game.known, p.game.selectable) = (0, false);
+    p.frames(3);
+    p.key(0x20);
+    p.frames(3);
+    assert_eq!(p.m.screen(), Some(Screen::Phone));
+    p.wait_for_symbol();
+    p.put_phone_away();
+    p.seconds(1.0);
+    p.key(0x20);
+    p.frames(5);
+    assert_eq!(p.m.screen(), None, "with the phone away, Accept is the game's");
+    assert_eq!(p.log_text("BitVice open, by the key"), 1, "{:#?}", p.game.log_text);
+    p.correct();
+}
+
+#[test]
+fn accept_belongs_to_the_other_icons_and_to_the_rest_of_the_phone() {
+    let mut p = Session::new();
+    save_keys(&[(0xFBD7_B3E6, 0x52, 1)]);
+    p.seconds(1.0);
+    p.build_up();
+    const MAPS: u32 = 0xDE4C_1007;
+    p.game.open_phone(APP);
+    p.seconds(0.5);
+    assert_eq!(p.game.held(), [1, 0, 0], "on the icon, the opening is the mod's");
+    p.game.move_to(MAPS);
+    p.seconds(0.5);
+    assert_eq!(p.game.held(), [0; 3], "on another one, it is the game's");
+    p.key(ENTER);
+    p.frames(5);
+    assert_eq!((p.m.screen(), p.game.others_opened), (None, 1));
+    // VISE forgets the other icon: it is still not BitVice.
+    p.game.known = 0;
+    p.frames(5);
+    p.key(ENTER);
+    p.frames(5);
+    assert_eq!((p.m.screen(), p.game.others_opened), (None, 2));
+    // From BitVice's icon to Reminders: the Accept given there is not for the icon.
+    p.game.move_to(APP);
+    p.frames(5);
+    p.key(0x52);
+    (p.game.known, p.game.selectable) = (0, false);
+    p.frames(5);
+    p.key(ENTER);
+    p.frames(5);
+    assert_eq!(p.m.screen(), None);
+    // The home screen came back, with the highlight on it.
+    p.game.move_to(APP);
+    p.frames(5);
+    p.key(ENTER);
+    p.frames(3);
+    assert_eq!(p.m.screen(), Some(Screen::Phone));
+    p.wait_for_symbol();
+    p.put_phone_away();
+    p.seconds(1.0);
+    assert_eq!(p.game.leftovers(), [""; 0]);
+    p.correct();
+}
+
+/// The arrows given inside the app moved the phone's highlight underneath: on closing, it was on another icon.
+#[test]
+fn arrows_inside_the_app_leave_the_phone_where_it_was() {
+    let mut p = Session::new();
+    p.seconds(1.0);
+    p.build_up();
+    p.open_on_phone();
+    p.key(BOTTOM);
+    p.key(TOP);
+    p.key(TOP);
+    assert_eq!(p.game.highlight, APP);
+    p.key(BACK);
+    p.seconds(1.0);
+    assert_eq!((p.m.screen(), p.game.phone, p.game.highlight), (None, true, APP));
+    // Outside the app the arrows are the phone's again.
+    p.key(TOP);
+    assert_eq!(p.game.highlight, FADED);
+    p.key(ENTER);
+    p.frames(5);
+    assert_eq!(p.m.screen(), None);
+    p.key(BOTTOM);
+    p.key(ENTER);
+    p.frames(3);
+    assert_eq!(p.m.screen(), Some(Screen::Phone));
+    p.wait_for_symbol();
+    p.put_phone_away();
+    p.correct();
+}
+
 /// A player in a hurry: presses everything, walks, switches saves and puts the phone away at any time.
 fn make_chaos(seed: u64, frames: usize, in_3d: bool) {
     let start = std::time::Instant::now();
@@ -2127,7 +2325,11 @@ fn make_chaos(seed: u64, frames: usize, in_3d: bool) {
                     b.complete = !b.complete;
                 }
             }
-            69..=71 => p.game.phone = !p.game.phone,
+            69..=71 if p.game.phone => p.game.phone = false,
+            69..=71 => p.game.open_phone([APP, FADED][chance(2) as usize]),
+            // VISE forgets the highlighted icon, or another one gets the highlight.
+            300..=302 => p.game.known = 0,
+            303 | 304 => p.game.move_to([APP, FADED][chance(2) as usize]),
             72..=80 => p.game.launched = p.game.phone,
             81..=120 => p.game.minutes += chance(90) as i64,
             121 if q % 7 == 0 => {
@@ -2150,6 +2352,7 @@ fn make_chaos(seed: u64, frames: usize, in_3d: bool) {
                     no_object: rare(chance(5)), model: if rare(chance(5)) { 0xCE11 } else { PHONE_MODEL },
                     lowers: chance(5) as u8, lock_leaks: rare(chance(4)),
                     lookup: chance(4) as usize, other_thing: rare(chance(2)), arrives: [0, 0, 9, 40, 60][chance(5) as usize], screen: MOD_SCREEN,
+                    arrows_leak: rare(chance(4)),
                 };
             }
             140 => p.game.in_front = chance(4) != 0,
@@ -2398,7 +2601,7 @@ fn opening_and_closing_fast_does_not_destroy_the_screen_too_soon() {
         p.correct();
     }
     p.seconds(1.0);
-    assert!(p.game.panel.is_none() && p.game.leftovers().is_empty(), "{:?}", p.game.leftovers());
+    assert!(p.game.panel.is_none() && p.game.leftovers_on_icon().is_empty(), "{:?}", p.game.leftovers());
     // The phone vanishes from the hand with the app open and the player leaves it: the screen waits for it before
     // being released.
     p.open_on_phone();
@@ -2411,7 +2614,7 @@ fn opening_and_closing_fast_does_not_destroy_the_screen_too_soon() {
     p.seconds(5.0);
     assert!(p.game.panel.is_some() && p.m.screen().is_none(), "{:#?}", p.game.log_text);
     p.seconds(2.0);
-    assert!(p.game.panel.is_none() && p.game.leftovers().is_empty(), "{:?}", p.game.leftovers());
+    assert!(p.game.panel.is_none() && p.game.leftovers_on_icon().is_empty(), "{:?}", p.game.leftovers());
     p.correct();
 }
 
@@ -2445,7 +2648,7 @@ fn the_app_shows_on_the_phone_glass_and_gives_it_back() {
     p.key(BACK);
     p.seconds(1.0);
     assert_eq!((p.m.screen(), p.game.phone), (None, true));
-    assert_eq!(p.game.leftovers(), [""; 0]);
+    assert_eq!(p.game.leftovers_on_icon(), [""; 0]);
     assert!(p.game.panel.is_none(), "the mod's screen leaves the game");
     assert_eq!(p.log_text("BitVice closed: 2 Back from the player, Some(1)"), 1, "{:#?}", p.game.log_text);
     // Without the app, Back belongs to the phone again.
@@ -2490,7 +2693,7 @@ fn the_symbol_shows_on_the_glass_while_the_app_opens() {
     assert!(p.m.is_opening());
     p.key(BACK);
     p.seconds(0.5);
-    assert_eq!((p.m.screen(), p.m.is_opening(), p.game.phone, p.game.leftovers()), (None, false, true, vec![]));
+    assert_eq!((p.m.screen(), p.m.is_opening(), p.game.phone, p.game.leftovers_on_icon()), (None, false, true, vec![]));
     // Without an image from VISE there is no symbol, and the app does not get stuck waiting for it.
     p.put_phone_away();
     let mut p = in_garage(|_| {});
@@ -2577,7 +2780,7 @@ fn until_the_phone_reaches_the_hand_nothing_shows_outside_it() {
     p.tap_app();
     p.key(BACK);
     p.seconds(0.5);
-    assert_eq!((p.m.screen(), p.game.phone, p.game.leftovers()), (None, true, vec![]));
+    assert_eq!((p.m.screen(), p.game.phone, p.game.leftovers_on_icon()), (None, true, vec![]));
     p.correct();
 }
 
@@ -2663,7 +2866,8 @@ fn changing_saves_and_leaving_leave_nothing_held() {
             }
             _ => p.m.shut_down(true),
         }
-        assert_eq!(p.game.leftovers(), [""; 0], "case {case}");
+        // The save changed with the phone open: its icon is still highlighted.
+        assert_eq!(if case == 0 { p.game.leftovers_on_icon() } else { p.game.leftovers() }, [""; 0], "case {case}");
         assert_eq!(p.game.overridden.len(), (case < 2) as usize, "the texts come back on leaving, and only then");
         p.correct();
     }
@@ -2708,7 +2912,7 @@ fn changing_saves_and_leaving_leave_nothing_held() {
             }
         }
         assert_eq!(p.game.taps, [(BACK, true), (BACK, false)], "case {case}");
-        assert_eq!(p.game.leftovers(), [""; 0], "case {case}");
+        assert_eq!(if case == 0 { p.game.leftovers_on_icon() } else { p.game.leftovers() }, [""; 0], "case {case}");
         p.correct();
     }
 }
