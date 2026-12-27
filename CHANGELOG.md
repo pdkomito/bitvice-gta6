@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.0
+
+- **Seven coins to buy and sell:** Bitcoin, Ethereum, Solana, XRP, Dogecoin, Litecoin and Ethereum Classic.
+- **Prices follow the real market**, read from the internet every five minutes, with moves five times larger. Without internet the last prices stay. It can be turned off in the app.
+- **New pages in BitVice:** what everything is worth and how much it moved, the list of coins, and each coin with its chart of the week, what you paid and your profit.
+- Buy and sell 10%, 25%, 50% or all, with the value next to it. Each trade costs 1%.
+- Mining pays about the same at any price of bitcoin.
+- Your mining carries over: the bitcoin you had stays, now at the new price. A save made by 0.5.0 does not open in older versions.
+
 ## 0.4.3
 
 - **BitVice opens every time on the phone.** After closing the app, the icon could stop answering until the phone was put away.

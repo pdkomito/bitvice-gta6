@@ -2,7 +2,7 @@
 
 ![BitVice: bitcoin mining inside GTA VI](docs/images/cover.jpg)
 
-![version 0.4.3](https://img.shields.io/badge/version-0.4.3-f7931a?style=for-the-badge)
+![version 0.5.0](https://img.shields.io/badge/version-0.5.0-f7931a?style=for-the-badge)
 ![GTA VI 1.0.2.1](https://img.shields.io/badge/GTA_VI-1.0.2.1-5b1a73?style=for-the-badge)
 ![VISE 0.9.8](https://img.shields.io/badge/VISE-0.9.8-5b1a73?style=for-the-badge)
 ![13 languages](https://img.shields.io/badge/languages-13-5b1a73?style=for-the-badge)
@@ -12,7 +12,7 @@
 
 </div>
 
-Buy graphics cards, set up mining rigs at home and mine bitcoin in story mode. You look after the power, the heat and the cards that burn out, and sell the coins in an app inside the in-game phone.
+Buy graphics cards, set up mining rigs at home and mine bitcoin in story mode. You look after the power, the heat and the cards that burn out, and trade seven coins in an app inside the in-game phone, at prices that follow the real market.
 
 ![A rig in a house, with its icon on the minimap; the game is in Portuguese](docs/images/in-game.jpg)
 
@@ -20,7 +20,8 @@ Buy graphics cards, set up mining rigs at home and mine bitcoin in story mode. Y
 
 - **Four 3D graphics cards**, sold from the computer shelf in electronics stores.
 - **Up to four rigs**, six slots each, in any house, apartment or garage.
-- **BitVice**, an app inside the in-game phone: price, selling, rigs and the power bill.
+- **BitVice**, an app inside the in-game phone: coins, charts, rigs and the power bill.
+- **Seven coins to buy and sell**: Bitcoin, Ethereum, Solana, XRP, Dogecoin, Litecoin and Ethereum Classic. [Real prices, livelier](#the-market).
 - **Power that depends on the district**: rich areas carry more load and charge more; poor areas are cheap, but the power goes out.
 - **Real trouble**: tripped breakers, outages, heat, wear and burned cards, repaired at the store.
 - **Everything lives in your save.** Load an older save and the mining goes back with it.
@@ -45,12 +46,12 @@ Offline story mode only.
 ## Install
 
 1. **Close the game** and back up your save folder.
-2. Download `BitVice-0.4.3.zip` from [Releases](https://github.com/pdkomito/bitvice-gta6/releases/latest).
+2. Download `BitVice-0.5.0.zip` from [Releases](https://github.com/pdkomito/bitvice-gta6/releases/latest).
 3. Open your VISE folder, the one with `vise_core.dll`.
 4. Extract the ZIP there and let it merge the `plugins` and `mods` folders. You should have `plugins/bitvice.asi` and eight `bitvice_card_*` files in `mods/stream/addon`.
 5. Start the game and load a save.
 
-**Did it work?** `vise.log`, in the same folder, has the line `bitvice: version 0.4.3 loaded`, and the BitVice app is on the phone.
+**Did it work?** `vise.log`, in the same folder, has the line `bitvice: version 0.5.0 loaded`, and the BitVice app is on the phone.
 
 Coming from 0.4.1? Read [Update and remove](#update-and-remove) first.
 
@@ -59,7 +60,7 @@ Coming from 0.4.1? Read [Update and remove](#update-and-remove) first.
 1. **Buy.** Go to Electric Boulevard, Super Friki Inc., ACPC or Simply Sound and pick **GRAPHICS CARDS** at the computer shelf. Get a mining rig and some cards.
 2. **Place it.** Inside a house or garage, open the phone, then **BitVice → Rigs → Place here**, and choose the spot.
 3. **Fill it and turn it on.** Walk up to the rig and interact. **CARDS** fills the slots; **CONTROLS** has the power switch, cooling and moving.
-4. **Sell.** Coins land in your BitVice wallet. **Sell** gets rid of half or all of them.
+4. **Trade.** What you mine lands in BitVice. In **Coins**, pick one to see its week, what you paid and your profit, then **Buy** or **Sell** 10%, 25%, 50% or all of it. Each trade costs 1%.
 5. **Pay the power bill** in **BitVice → Power**. Three days without paying and the power is cut.
 
 ![The BitVice screens](docs/images/phone.jpg)
@@ -83,6 +84,13 @@ Rigs cost $5,000, $12,000, $25,000 and $50,000, in that order.
 <td><img src="docs/images/rig-cards.jpg" alt="The cards inside a rig"></td>
 </tr>
 </table>
+
+### The market
+
+- Prices come from the real market every five minutes, and their moves are **five times larger** in the game: if a coin is 1% above its average of the week, in the game it is 5% above.
+- A game price never leaves the range between half and twice the real one.
+- Mining pays about the same at any price of bitcoin. What changes your profit is when you sell.
+- **Without internet** the last prices stay, and the game moves them a little on its own. You can also turn it off in **BitVice → Coins → Live prices**.
 
 ### Power by district
 
@@ -113,7 +121,8 @@ BitVice shows the local power before you place a rig. Rigs in the same home shar
 
 ## Good to know
 
-- The bitcoin price is simulated. The mod never goes online and has nothing to do with real money.
+- **The mod goes online for one thing:** reading public prices from `data-api.binance.vision`. The request has the ticker of the coin and nothing about you or your game. Turn it off in the app and nothing goes out.
+- It is a game. No real money, wallet or account is involved, and nothing here is investment advice.
 - Outages stop the mining, but street lights stay on.
 - The mod does not check who owns a home: any house, apartment or garage works.
 - In Korean, Japanese and Chinese, rig names are typed in Latin letters.
@@ -147,7 +156,7 @@ cargo test --workspace
 cargo build --release -p bitvice
 ```
 
-Copy `target/release/bitvice.dll` to `plugins` as `bitvice.asi`. The tests run the whole mod in a fake game, without GTA VI.
+Copy `target/release/bitvice.dll` to `plugins` as `bitvice.asi`. The tests run the whole mod in a fake game, without GTA VI and without going online.
 
 | Folder | What is in it |
 | --- | --- |
@@ -162,6 +171,7 @@ To look at the screens without the game: `cargo run --release -p bitvice-core --
 
 - Made by [pdkomito](https://github.com/pdkomito). Code under the [MIT license](LICENSE).
 - [VISE](https://github.com/letilav0/VISE) by letilav0: the loader and the tool that converts the 3D models (MIT). The cards' meshes are the mod's own; the files use the structure and material of a game prop.
+- Prices: Binance's public market data, under [its terms](https://github.com/binance/binance-public-data/blob/master/TERMS_AND_CONDITIONS.md) (CC BY-NC-SA 4.0), read by each player's copy and not included here. They only allow uses that make no money. Binance has no part in this mod and does not endorse it.
 - Fonts: Outfit, Barlow Condensed, Figtree, Passion One, Manrope, Sofia Sans Condensed and Noto Sans JP, KR, SC and TC (SIL Open Font License). Full texts in [`licenses/`](licenses).
 
 A free fan project, not affiliated with Rockstar Games or Take-Two Interactive. The graphics cards are fictional.

@@ -5,6 +5,7 @@ pub mod pocket;
 pub mod phone;
 pub mod controls;
 pub mod typing;
+pub mod web;
 pub mod icons;
 pub mod window;
 pub mod game;
@@ -75,8 +76,10 @@ pub unsafe extern "C" fn vise_plugin_init(h: *const Host, f: *mut PluginInfo) ->
     if !found.is_empty() {
         p.log_line(&format!("art from the folder plugins/bitvice: {}", found.join(", ")));
     }
-    if let Ok(mut m) = MOD.lock() {
-        *m = Some((Mod::new(p), handle));
+    let mut m = Mod::new(p);
+    m.web.download = Some(web::download);
+    if let Ok(mut keeps) = MOD.lock() {
+        *keeps = Some((m, handle));
     }
     0
 }

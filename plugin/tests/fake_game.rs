@@ -1286,21 +1286,23 @@ fn from_the_shop_to_selling_bitcoin() {
 
     assert_eq!(p.e().status(0), Status::Mining);
     p.pass_hours(40);
-    assert!(p.e().sat > 0, "a block came out");
+    assert!(p.e().coins[0] > 0, "a block came out");
     assert!(p.game.point, "the app gives notice");
     assert!(p.game.events.iter().any(|a| a.0 == "Power bill"), "{:?}", p.game.events);
 
     p.open_on_phone();
     assert!(!p.game.point && p.game.about == 1 && p.game.held() == [1; 3]);
-    p.page(0, Screen::PhoneSell);
+    p.page(0, Screen::PhoneCoins);
+    p.page(0, Screen::PhoneCoin(0));
+    p.page(1, Screen::PhoneSell(0));
     p.paint();
-    let (before, sat) = (p.game.wallet, p.e().sat);
-    let valid = p.e().sale_value(sat);
-    p.key(BOTTOM); // half, all
-    p.key(ENTER);
+    let (before, sat) = (p.game.wallet, p.e().coins[0]);
+    let valid = p.e().sale_value(0, sat);
+    p.page(3, Screen::PhoneCoin(0)); // 10%, 25%, 50%, 100%
     p.seconds(1.0);
-    assert_eq!((p.e().sat, p.game.wallet), (0, before + valid));
+    assert_eq!((p.e().coins[0], p.game.wallet), (0, before + valid));
     // Pay the bill.
+    p.key(BACK);
     p.key(BACK);
     assert_eq!(p.m.screen(), Some(Screen::Phone));
     p.page(2, Screen::PhonePower);
@@ -2579,7 +2581,7 @@ fn without_a_screen_of_its_own_the_mod_leaves_the_phones_alone() {
         p.game.errors.retain(|e| !e.starts_with("went to draw on screen 35"));
         assert_eq!((p.m.route(), p.game.on_glass(), p.game.loose(), p.game.placed), (Some(Route::Screen), 0, 2, 0), "{:#?}", p.game.log_text);
         assert_eq!(p.log_text("; drawing at a fixed place on the screen"), 1, "{:#?}", p.game.log_text);
-        p.page(0, Screen::PhoneSell);
+        p.page(0, Screen::PhoneCoins);
         p.put_phone_away();
         p.seconds(1.0);
         assert_eq!(p.game.leftovers(), [""; 0]);
@@ -2685,7 +2687,7 @@ fn the_symbol_shows_on_the_glass_while_the_app_opens() {
     let s = frames as f32 / 30.0;
     assert!((0.5..0.85).contains(&s), "the symbol stayed {s:.2} s");
     assert_eq!((p.m.screen(), p.log_text("opening: symbol on the glass")), (Some(Screen::Phone), 1), "{:#?}", p.game.log_text);
-    p.page(0, Screen::PhoneSell);
+    p.page(0, Screen::PhoneCoins);
     // Back works at any time, and the next time the symbol appears again.
     p.put_phone_away();
     p.seconds(1.0);
@@ -2701,7 +2703,7 @@ fn the_symbol_shows_on_the_glass_while_the_app_opens() {
     p.tap_app();
     p.seconds(1.6);
     assert!(!p.m.is_opening());
-    p.page(0, Screen::PhoneSell);
+    p.page(0, Screen::PhoneCoins);
     p.correct();
 }
 
@@ -3153,7 +3155,7 @@ fn a_prop_slow_to_spawn_is_never_left_over() {
 fn a_back_press_that_slips_through_the_lock_is_logged() {
     let mut p = in_garage(|j| j.lock_leaks = true);
     p.open_on_phone();
-    p.page(0, Screen::PhoneSell);
+    p.page(0, Screen::PhoneCoins);
     p.key(BACK);
     p.seconds(0.5);
     assert_eq!((p.m.screen(), p.game.phone), (None, false));
@@ -3438,4 +3440,141 @@ fn one_prompt_per_shop_and_only_at_the_shelf() {
         assert_eq!((p.m.screen(), p.log_text(&format!("shop open: {name}"))), (Some(Screen::Shop(SHOPS.iter().position(|l| *l == name).unwrap() as u8)), 1));
         p.correct();
     }
+}
+
+// The market -------------------------------------------------------------------------------------------------------------
+
+use bitvice_core::market::{Feed, COINS, LIST};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+
+/// Two quiet weeks and a rise of one percent, in every coin.
+fn quiet_feed() -> Feed {
+    let of = |base: f64| [vec![base * 2.0; 55], vec![base * 2.02]].concat();
+    Feed { prices: std::array::from_fn(|c| Some(of(LIST[c].base))) }
+}
+
+/// Lets the thread of the request work: it runs on the PC's clock, not on the fake game's.
+fn until_answered(p: &mut Session, calls: &AtomicUsize, wanted: usize) {
+    for _ in 0..400 {
+        p.frames(1);
+        if calls.load(SeqCst) >= wanted {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(calls.load(SeqCst), wanted);
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    p.frames(2);
+}
+
+#[test]
+fn buying_and_selling_a_coin_moves_the_games_money() {
+    let mut p = in_garage(|_| {});
+    p.open_on_phone();
+    p.page(0, Screen::PhoneCoins);
+    p.page(4, Screen::PhoneCoin(4));
+    p.page(0, Screen::PhoneBuy(4));
+    let before = p.game.wallet.max(p.game.bank);
+    let (all, wallet, buckme) = (before / 2, p.game.wallet, p.game.bank);
+    p.page(2, Screen::PhoneCoin(4));
+    p.seconds(3.0);
+    assert_eq!((wallet + buckme) - (p.game.wallet + p.game.bank), all, "half of the fuller pocket went out, once");
+    assert_eq!((p.m.message(), p.e().paid[4]), (Some("Purchased"), all as f64));
+    let (held, before) = (p.e().coins[4], p.game.wallet);
+    assert!(held > 0);
+    p.page(1, Screen::PhoneSell(4));
+    let value = p.e().sale_value(4, held);
+    p.page(3, Screen::PhoneCoin(4));
+    p.seconds(1.0);
+    assert_eq!((p.e().coins[4], p.e().paid[4], p.game.wallet), (0, 0.0, before + value));
+    p.put_phone_away();
+    p.seconds(1.0);
+    p.correct();
+}
+
+#[test]
+fn real_prices_arrive_without_holding_the_game_and_follow_the_save() {
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    fn answers(_: &AtomicBool) -> Feed {
+        CALLS.fetch_add(1, SeqCst);
+        quiet_feed()
+    }
+    let mut p = in_garage(|_| {});
+    p.m.web.download = Some(answers);
+    until_answered(&mut p, &CALLS, 1);
+    let q = &p.e().market.quotes[0];
+    let without_sway = q.price() / q.sway.exp() / (LIST[0].base * 2.0);
+    assert!(p.e().market.live && q.real == LIST[0].base * 2.02 && (without_sway - 1.051).abs() < 0.001, "{q:?}");
+    assert_eq!(p.log_text("market: 7 coins from the internet"), 1, "{:#?}", p.game.log_text);
+    // Only every five minutes, and without repeating the line in the log.
+    p.seconds(290.0);
+    assert_eq!(CALLS.load(SeqCst), 1);
+    p.seconds(11.0);
+    until_answered(&mut p, &CALLS, 2);
+    assert_eq!(p.log_text("market: 7 coins from the internet"), 1);
+    // A state without live prices, like the one of a save that has just been loaded, gets the last answer at once.
+    let e = p.m.state_mut().unwrap();
+    e.market = Default::default();
+    p.frames(1);
+    assert!(p.e().market.live && p.e().market.quotes[6].real == LIST[6].base * 2.02);
+    assert_eq!(CALLS.load(SeqCst), 2);
+    p.correct();
+}
+
+#[test]
+fn without_internet_the_last_prices_stay_and_it_asks_again() {
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    fn works_only_the_first_time(_: &AtomicBool) -> Feed {
+        match CALLS.fetch_add(1, SeqCst) {
+            0 => quiet_feed(),
+            1 => panic!("a fault of the thread is the same as no answer"),
+            _ => Feed::default(),
+        }
+    }
+    let mut p = in_garage(|_| {});
+    p.m.web.download = Some(works_only_the_first_time);
+    until_answered(&mut p, &CALLS, 1);
+    let price = p.e().price(0);
+    p.seconds(301.0);
+    until_answered(&mut p, &CALLS, 2);
+    assert!(!p.e().market.live && (p.e().price(0) / price - 1.0).abs() < 0.2, "from {price} to {}", p.e().price(0));
+    p.seconds(61.0);
+    until_answered(&mut p, &CALLS, 3);
+    assert_eq!(p.log_text("market: offline, last prices kept"), 1, "{:#?}", p.game.log_text);
+    p.correct();
+}
+
+#[test]
+fn turned_off_in_the_app_nothing_goes_online() {
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    static STOPPED: AtomicBool = AtomicBool::new(false);
+    fn slow(stop: &AtomicBool) -> Feed {
+        CALLS.fetch_add(1, SeqCst);
+        for _ in 0..1000 {
+            if stop.load(SeqCst) {
+                STOPPED.store(true, SeqCst);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        quiet_feed()
+    }
+    let mut p = in_garage(|_| {});
+    p.m.web.download = Some(slow);
+    until_answered(&mut p, &CALLS, 1);
+    // While it waits the game goes on, and turning it off gives up on the request.
+    p.open_on_phone();
+    p.page(0, Screen::PhoneCoins);
+    p.page(COINS, Screen::PhoneCoins);
+    assert!(!p.e().market.online);
+    p.seconds(1.0);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(STOPPED.load(SeqCst));
+    p.seconds(400.0);
+    assert!(!p.e().market.live && CALLS.load(SeqCst) == 1);
+    // Turned on again, it asks right away; and leaving in the middle of a request holds nothing.
+    p.page(0, Screen::PhoneCoins);
+    until_answered(&mut p, &CALLS, 2);
+    p.put_phone_away();
+    p.correct();
 }

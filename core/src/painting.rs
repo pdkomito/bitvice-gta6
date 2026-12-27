@@ -8,6 +8,7 @@ use crate::power::grid;
 use crate::figures::{self, dimmed, figure, Hint, CARDS, CARDS_ON_TILE};
 use crate::lang::{place, plural, t};
 use crate::letter::{fit, cap_height, measure, wrap, Face, Align, Text};
+use crate::market;
 use crate::menu::*;
 use crate::canvas::{Contour, Color, Canvas, Paint};
 use crate::tf;
@@ -907,16 +908,19 @@ pub fn paint_splash() -> Vec<Layer> {
 fn app(p: &mut Canvas, menu: &Menu, e: &State, screen: Screen) {
     p.figure(figure("background"), 0.0, 0.0, GLASS.0, GLASS.1, None, 1.0);
     let rows = menu.rows(e);
-    // The tiles of the rigs and the letters of the keyboard are buttons outside the stack; on the other screens the
-    // stack has them all.
+    // The tiles of the rigs and of the coins and the letters of the keyboard are buttons outside the stack; on the other
+    // screens the stack has them all.
     let from = match screen {
         Screen::PhoneRigs => e.rigs.len(),
+        Screen::PhoneCoins => market::COINS,
         Screen::PhoneName(_) => KEY_SAVE,
         _ => 0,
     };
     let y = glass_buttons(p, &rows[from..], menu.cursor().checked_sub(from));
     match screen {
-        Screen::PhoneSell => sell(p, menu, e, &rows, y),
+        Screen::PhoneCoins => coins(p, menu, e, &rows[..from], y),
+        Screen::PhoneCoin(c) => one_coin(p, e, c as usize, y),
+        Screen::PhoneBuy(c) | Screen::PhoneSell(c) => trade(p, menu, e, c as usize, &rows, y),
         Screen::PhoneRigs => rigs(p, menu, &rows[..from], y),
         Screen::PhoneRig(i) => one_rig(p, e, i, y),
         Screen::PhoneName(i) => keyboard(p, menu, &e.name(i), &rows[..from], y),
@@ -989,22 +993,36 @@ fn tile(p: &mut Canvas, y: f32, h: f32) {
     p.frame_box(48.0, y, 768.0, h, 16.0, 3.0, EDGE);
 }
 
+/// +4.2%
+fn signed(v: f64) -> String {
+    format!("{}{:.1}%", if v < 0.0 { "-" } else { "+" }, v.abs() * 100.0)
+}
+
+/// How much it went up or down, in green or red with a triangle in front, from `x` on or up to it.
+fn moved(p: &mut Canvas, up: bool, text: &str, x: f32, y: f32, size: f32, side: Align) {
+    let (k, m, color) = (size / COINS, if up { 1.0 } else { -1.0 }, if up { ROSE } else { DROPPED });
+    let e = strong(size, color);
+    let w = 76.0 * k + e.width(text);
+    let x = match side {
+        Align::Left => x,
+        Align::Middle => x - w / 2.0,
+        Align::Right => x - w,
+    };
+    let c = y - 19.1 * k;
+    p.polygon(&[(x, c + 26.0 * k * m), (x + 30.0 * k, c - 26.0 * k * m), (x + 60.0 * k, c + 26.0 * k * m)], color);
+    write_text(p, text, x + 76.0 * k, y, e);
+}
+
 const COIN_TILE: f32 = 593.2;
 
-/// The coin card: symbol, name, exchange rate and how much it moved.
-fn coin_tile(p: &mut Canvas, e: &State, y: f32) {
-    let middle = GLASS.0 / 2.0;
+/// The coin card: symbol, name, price and how much it moved in a day.
+fn coin_tile(p: &mut Canvas, e: &State, coin: usize, y: f32) {
+    let (middle, change) = (GLASS.0 / 2.0, e.market.quotes[coin].change());
     tile(p, y, COIN_TILE);
-    figures::coin(p, middle, y + 128.0, 72.0);
-    write_text(p, "Bitcoin", middle, y + 285.6, robin(LABEL, PINK).middle());
-    write_text(p, &dollars(e.rate as i64), middle, y + 414.2, strong(NUMBER, TEXT).middle());
-    let v = e.variation();
-    let (color, sign) = if v < 0.0 { (DROPPED, "-") } else { (ROSE, "+") };
-    let (text, e) = (format!("{sign}{:.1}%", v.abs() * 100.0), strong(COINS, color));
-    let x = middle - (76.0 + e.width(&text)) / 2.0;
-    let (c, m) = (y + 506.8, if v < 0.0 { -1.0 } else { 1.0 });
-    p.polygon(&[(x, c + 26.0 * m), (x + 30.0, c - 26.0 * m), (x + 60.0, c + 26.0 * m)], color);
-    write_text(p, &text, x + 76.0, y + 525.9, e);
+    figures::crypto(p, coin, middle, y + 128.0, 72.0);
+    write_text(p, market::LIST[coin].name, middle, y + 285.6, robin(LABEL, PINK).middle());
+    write_text(p, &price(e.price(coin)), middle, y + 414.2, strong(NUMBER, TEXT).middle());
+    moved(p, change >= 0.0, &signed(change), middle, y + 525.9, COINS, Align::Middle);
 }
 
 /// Label, number and divider: the piece of the app for any measure.
@@ -1038,22 +1056,111 @@ fn home_page(p: &mut Canvas, e: &State, buttons: f32) {
     p.rounded(72.0, 64.0, w, 96.0, 48.0, PURPLE);
     figures::coin(p, 120.0, 112.0, 40.0);
     write_text(p, "BitVice", 178.0, 127.0, robin(LABEL, LILAC));
-    write_text(p, &dollars(e.in_dollars(e.sat as f64) as i64), 74.0, 297.0, strong(NUMBER, TEXT));
-    write_text(p, &format!("{} BTC", bitcoins(e.sat)), 74.0, 384.6, strong(COINS, PINK));
-    coin_tile(p, e, 396.0 + (buttons - 396.0 - COIN_TILE) / 2.0);
+    let (now, yesterday) = e.total();
+    let total = dollars(now as i64);
+    write_text(p, &total, 74.0, 297.0, that_fits(&total, &[NUMBER, TRADE], 716.0));
+    if yesterday > 0.0 {
+        moved(p, now >= yesterday, &format!("{} · {}", gain(now - yesterday), signed(now / yesterday - 1.0)), 74.0, 384.6, COINS, Align::Left);
+    }
+    coin_tile(p, e, e.main_coin(), 396.0 + (buttons - 396.0 - COIN_TILE) / 2.0);
 }
 
-fn sell(p: &mut Canvas, menu: &Menu, e: &State, rows: &[Row], buttons: f32) {
-    app_header(p, t("Sell bitcoin"));
-    coin_tile(p, e, 152.0);
-    // Both pairs always stay: the second one is what keeps the number close to its name.
-    let value = rows.get(menu.cursor()).filter(|l| matches!(l.action, Action::SellBitcoin(_))).map_or_else(|| dollars(0), |l| l.value.clone());
+/// +$312
+fn gain(v: f64) -> String {
+    format!("{}{}", if v < 0.0 { "" } else { "+" }, dollars(v as i64))
+}
+
+/// One coin per line: its price, how much it moved in a day and what the player has of it.
+fn coins(p: &mut Canvas, menu: &Menu, e: &State, rows: &[Row], buttons: f32) {
+    app_header(p, t("Coins"));
+    const BETWEEN: f32 = 18.0;
+    let h = ((buttons - 24.0 - 144.0 + BETWEEN) / rows.len() as f32 / 3.0).floor() * 3.0 - BETWEEN;
+    for (c, l) in rows.iter().enumerate() {
+        let (y, change) = (144.0 + c as f32 * (h + BETWEEN), e.market.quotes[c].change());
+        tile(p, y, h);
+        if c == menu.cursor() {
+            p.frame_box(40.0, y - 8.0, 784.0, h + 16.0, 24.0, 4.0, LILAC);
+        }
+        figures::crypto(p, c, 124.0, y + h / 2.0, 44.0);
+        let (first, second) = (y + h / 2.0 - 10.0, y + h / 2.0 + 44.0);
+        write_text(p, &l.text, 190.0, first, robin(LABEL, TEXT));
+        write_text(p, &l.value, 782.0, first, strong(LABEL, TEXT).right());
+        let has = if e.coins[c] > 0 { amount(c, e.coins[c]) } else { market::LIST[c].ticker.into() };
+        write_within(p, &has, 190.0, second, robin(38.0, LILAC), 390.0);
+        moved(p, change >= 0.0, &signed(change), 782.0, second, 38.0, Align::Right);
+    }
+}
+
+/// The page of a coin: the chart of the week, and what the player has, paid and made with it.
+fn one_coin(p: &mut Canvas, e: &State, coin: usize, buttons: f32) {
+    app_header(p, market::LIST[coin].name);
+    const TALL: f32 = 475.0;
+    let q = &e.market.quotes[coin];
+    tile(p, 152.0, TALL);
+    figures::crypto(p, coin, 134.0, 234.0, 52.0);
+    write_text(p, &price(q.price()), 210.0, 268.0, strong(NUMBER, TEXT));
+    moved(p, q.change() >= 0.0, &signed(q.change()), 84.0, 352.0, COINS, Align::Left);
+    write_text(p, t("in 24 h"), 782.0, 352.0, robin(LABEL, LILAC).right());
+    chart(p, q, [84.0, 400.0, 540.0, 180.0]);
+
+    let (has, paid, profit) = (e.coins[coin], e.paid[coin], e.profit(coin));
+    let own = if has > 0 { format!("{} · {}", amount(coin, has), dollars(e.in_dollars(coin, has) as i64)) } else { amount(coin, 0) };
+    // What was mined cost nothing: there is no percentage of nothing.
+    let made = if paid >= 1.0 { format!("{} · {}", gain(profit), signed(profit / paid)) } else { gain(profit) };
+    let measure = |name: &str, value: String, color: Color| Measure { name: name.into(), e: Text { color, ..that_fits(&value, &[TRADE, COINS, LABEL, 36.0], 716.0) }, value };
     let list = [
-        Measure { name: t("Balance").into(), value: format!("{} BTC", bitcoins(e.sat)), e: strong(COINS, PINK) },
-        Measure { name: t("Value").into(), value, e: strong(TRADE, TEXT) },
+        measure(t("You own"), own, PINK),
+        measure(t("You paid"), dollars(paid as i64), TEXT),
+        if profit < 0.0 { measure(t("Loss"), made, DROPPED) } else { measure(t("Profit"), if has > 0 { made } else { dollars(0) }, if has > 0 { ROSE } else { TEXT }) },
     ];
-    // An eighth to spare above and another below (000678@50-62).
-    let (y, excess) = (152.0 + COIN_TILE, (buttons - 152.0 - COIN_TILE) / 8.0);
+    let (y, excess) = (152.0 + TALL, (buttons - 152.0 - TALL) / 14.0);
+    measures(p, &list, y + excess, buttons - excess);
+}
+
+/// The prices of the week, from the oldest to now, with the highest and the lowest on the side.
+fn chart(p: &mut Canvas, q: &market::Quote, [x, y, w, h]: [f32; 4]) {
+    let prices: Vec<f64> = q.past.iter().copied().chain([q.price()]).collect();
+    let (low, high) = prices.iter().fold((f64::MAX, 0.0f64), |(a, b), v| (a.min(*v), b.max(*v)));
+    let height = |v: f64| y + h - if high > low { ((v - low) / (high - low)) as f32 } else { 0.5 } * h;
+    let step = w / (prices.len() - 1).max(1) as f32;
+    let line: Vec<(f32, f32)> = prices.iter().enumerate().map(|(i, v)| (x + i as f32 * step, height(*v))).collect();
+    let floor = y + h + 24.0;
+    let under: Vec<(f32, f32)> = line.iter().copied().chain([(x + w, floor), (x, floor)]).collect();
+    p.polygon(&under, strength(PINK, 0.18));
+    p.risk(&line, 6.0, PINK);
+    // A disc on each corner, or the line shows a notch where it turns.
+    line.iter().for_each(|(x, y)| p.circle(*x, *y, 3.0, PINK));
+    p.circle(x + w, line[line.len() - 1].1, 9.0, TEXT);
+    let small = robin(36.0, LILAC).right();
+    write_text(p, &price(high), 782.0, y + 12.0, small);
+    write_text(p, &plural("{n} day|{n} days", 7), 782.0, y + h / 2.0 + 12.0, Text { color: strength(LILAC, 0.6), ..small });
+    write_text(p, &price(low), 782.0, y + h + 12.0, small);
+}
+
+/// How much to buy or to sell, with the count of the selected button.
+fn trade(p: &mut Canvas, menu: &Menu, e: &State, coin: usize, rows: &[Row], buttons: f32) {
+    let (name, change) = (market::LIST[coin].name, e.market.quotes[coin].change());
+    let buying = matches!(menu.screen(), Some(Screen::PhoneBuy(_)));
+    app_header(p, &if buying { tf!("Buy {coin}", coin = name) } else { tf!("Sell {coin}", coin = name) });
+    const TALL: f32 = 184.0;
+    tile(p, 152.0, TALL);
+    figures::crypto(p, coin, 138.0, 244.0, 56.0);
+    write_text(p, name, 222.0, 224.0, robin(LABEL, PINK));
+    write_text(p, &price(e.price(coin)), 222.0, 298.0, strong(TRADE, TEXT));
+    moved(p, change >= 0.0, &signed(change), 782.0, 298.0, LABEL, Align::Right);
+    let (goes, comes) = match rows.get(menu.cursor()).map(|l| l.action) {
+        Some(Action::BuyCoin(_, v)) => (dollars(v), amount(coin, e.bought_with(coin, v))),
+        Some(Action::SellCoin(_, q)) => (amount(coin, e.portion(coin, q)), dollars(e.sale_value(coin, e.portion(coin, q)))),
+        _ if buying => (dollars(0), amount(coin, 0)),
+        _ => (amount(coin, 0), dollars(0)),
+    };
+    let measure = |name: &str, value: String, color: Color| Measure { name: name.into(), e: Text { color, ..that_fits(&value, &[TRADE, COINS, LABEL, 36.0], 716.0) }, value };
+    let list = if buying {
+        [measure(t("Available"), dollars(menu.balances.most()), PINK), measure(t("You pay"), goes, TEXT), measure(t("You get, minus the 1% fee"), comes, TEXT)]
+    } else {
+        [measure(t("You own"), amount(coin, e.coins[coin]), PINK), measure(t("You sell"), goes, TEXT), measure(t("You get, minus the 1% fee"), comes, TEXT)]
+    };
+    let (y, excess) = (152.0 + TALL, (buttons - 152.0 - TALL) / 10.0);
     measures(p, &list, y + excess, buttons - excess);
 }
 
@@ -1239,19 +1346,24 @@ mod tests {
             e.rigs.push(Rig { on: i < 3, slots, spot: (i < 3).then(Spot::default), ..Default::default() });
         }
         e.stored = (0..20).map(|i| Card { model: i % 4, state: 1.0 - i as f32 * 0.04 }).collect();
-        e.sat = 123_456_789;
         e.skip_ahead(3 * DAY_MINUTES);
+        // All the money the game can hold, in each coin, and one that lost half of it.
+        for c in 0..market::COINS {
+            e.buy(c, 999_999_999);
+        }
+        e.paid[3] *= 2.0;
         e
     }
 
     fn opened(screen: Screen) -> Menu {
         let mut m = Menu::default();
         m.open(screen);
+        m.balances = RICH;
         m
     }
 
     const IN_GAME: [Screen; 8] = [Screen::Shop(0), Screen::ShopCards, Screen::ShopRigs, Screen::ShopSell, Screen::ShopRepair, Screen::Rig(0), Screen::Slot(0, 5), Screen::Slot(0, 0)];
-    const ON_GLASS: [Screen; 7] = [Screen::Phone, Screen::PhoneSell, Screen::PhoneRigs, Screen::PhoneRig(0), Screen::PhoneRig(3), Screen::PhoneName(0), Screen::PhonePower];
+    const ON_GLASS: [Screen; 14] = [Screen::Phone, Screen::PhoneCoins, Screen::PhoneCoin(0), Screen::PhoneCoin(3), Screen::PhoneCoin(4), Screen::PhoneBuy(4), Screen::PhoneBuy(6), Screen::PhoneSell(0), Screen::PhoneSell(4), Screen::PhoneRigs, Screen::PhoneRig(0), Screen::PhoneRig(3), Screen::PhoneName(0), Screen::PhonePower];
 
     #[test]
     fn every_layer_fits_the_screen_and_the_game_on_any_monitor() {
@@ -1399,6 +1511,8 @@ mod tests {
         assert_eq!((dropped.status(0), blackout.status(0)), (Status::Breaker, Status::Blackout));
         let mut light = dropped.clone();
         light.rigs.iter_mut().skip(1).for_each(|s| s.on = false);
+        // The three ways the prices can be: live, turned off, and without internet in the others.
+        (light.market.live, dropped.market.online) = (true, false);
         [full(), none_stored, fresh, dropped, light, blackout, State::new(1)]
     }
 

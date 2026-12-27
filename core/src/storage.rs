@@ -2,11 +2,12 @@
 
 use crate::districts::NAMES;
 use crate::economy::*;
+use crate::market::{Quote, BTC, WEEK};
 
 pub const LIMIT: usize = 4096;
-/// Version 2 added the property and the name of the rigs; version 3, the breaker, the outages and the cards in repair.
-/// All are read.
-const VERSION: u8 = 3;
+/// Version 2 added the property and the name of the rigs; version 3, the breaker, the outages and the cards in repair;
+/// version 4, the other coins and their prices. All are read.
+const VERSION: u8 = 4;
 
 struct Typing(Vec<u8>);
 
@@ -27,6 +28,17 @@ impl Typing {
         self.u8(p.model);
         // Rounded up: a card that is still alive must not come back burned.
         self.u16((p.state.clamp(0.0, 1.0) * 60_000.0).ceil() as u16);
+    }
+    fn quote(&mut self, q: &Quote) {
+        let real = q.real as f32;
+        self.f32(real);
+        self.f32(q.average as f32);
+        self.f32(q.sway as f32);
+        self.u8(q.past.len() as u8);
+        // The chart goes as the distance from the real price, from 20 times below to 20 times above, in two bytes.
+        for v in &q.past {
+            self.u16((((v / real as f64).ln() + 3.0) / 6.0 * 65_535.0).round().clamp(0.0, 65_535.0) as u16);
+        }
     }
 }
 
@@ -61,6 +73,14 @@ impl Reading<'_> {
         let state = (self.u16()? as f32 / 60_000.0).min(1.0);
         ((model as usize) < MODELS.len()).then_some(Card { model, state })
     }
+    fn price(&mut self) -> Option<f64> {
+        self.f32().map(f64::from).filter(|v| *v > 0.0)
+    }
+    fn quote(&mut self) -> Option<Quote> {
+        let (real, average, sway) = (self.price()?, self.price()?, self.f32()? as f64);
+        let past = (0..self.u8()?).map(|_| Some(real * (self.u16()? as f64 / 65_535.0 * 6.0 - 3.0).exp())).collect::<Option<Vec<_>>>()?;
+        (past.len() <= WEEK).then_some(Quote { real, average, sway, past })
+    }
 }
 
 fn checksum(data: &[u8]) -> u32 {
@@ -69,21 +89,19 @@ fn checksum(data: &[u8]) -> u32 {
 
 pub fn write_text(e: &State) -> String {
     let mut w = Typing(vec![VERSION]);
-    w.u64(e.sat);
     w.u64(e.sat_total);
     w.u64(e.sold as u64);
     w.u64(e.open_bill.to_bits());
     w.u64(e.overdue_bill as u64);
     w.u8(e.days_overdue);
     w.u16(e.bill_minutes as u16);
-    w.u64(e.rate.to_bits());
-    w.f32(e.wave.0);
-    w.u8(e.wave.1);
-    w.u8(e.rate_minutes as u8);
+    w.u8(e.hour_minutes as u8);
     w.u64(e.rng);
-    w.u8(e.history.len() as u8);
-    for v in &e.history {
-        w.f32(*v as f32);
+    w.u8(e.market.online as u8);
+    for (i, q) in e.market.quotes.iter().enumerate() {
+        w.u64(e.coins[i]);
+        w.u64(e.paid[i].to_bits());
+        w.quote(q);
     }
     w.u8(e.stored.len() as u8);
     for p in &e.stored {
@@ -148,18 +166,33 @@ pub fn read_from(text: &[u8]) -> Option<State> {
     }
     let number = |v: u64| Some(f64::from_bits(v)).filter(|v| v.is_finite());
     let mut e = State::new(1);
-    e.sat = r.u64()?;
+    if version < 4 {
+        e.coins[BTC] = r.u64()?;
+    }
     e.sat_total = r.u64()?;
     e.sold = r.u64()? as i64;
     e.open_bill = number(r.u64()?)?;
     e.overdue_bill = r.u64()? as i64;
     e.days_overdue = r.u8()?;
     e.bill_minutes = r.u16()? as i64;
-    e.rate = number(r.u64()?)?;
-    e.wave = (r.f32()?, r.u8()?);
-    e.rate_minutes = r.u8()? as i64;
+    if version < 4 {
+        // The exchange rate was made up by the game: it stays behind.
+        r.take_text::<13>()?;
+    }
+    e.hour_minutes = r.u8()? as i64;
     e.rng = r.u64()?;
-    e.history = (0..r.u8()?).map(|_| r.f32().map(f64::from)).collect::<Option<_>>()?;
+    if version < 4 {
+        for _ in 0..r.u8()? {
+            r.f32()?;
+        }
+    } else {
+        e.market.online = r.u8()? != 0;
+        for i in 0..e.coins.len() {
+            e.coins[i] = r.u64()?;
+            e.paid[i] = number(r.u64()?)?;
+            e.market.quotes[i] = r.quote()?;
+        }
+    }
     e.stored = (0..r.u8()?).map(|_| r.card()).collect::<Option<_>>()?;
     for _ in 0..r.u8()? {
         let marks = r.u8()?;
@@ -221,7 +254,9 @@ mod tests {
         }
         e.repairs = (0..MAX_REPAIRS).map(|i| RepairJob { model: i as u8 % 4, shop: i as u8 % 3, minutes: 60 * i as i64 }).collect();
         e.stored = vec![Card::new(3); MAX_STORED];
-        e.sat = 123_456_789;
+        e.coins = std::array::from_fn(|i| 123_456_789 << (5 * i));
+        e.paid = std::array::from_fn(|i| 1_000.5 * i as f64);
+        e.market.online = false;
         e
     }
 
@@ -232,7 +267,12 @@ mod tests {
         assert!(t.len() <= LIMIT, "{} characters", t.len());
         let v = read_from(t.as_bytes()).unwrap();
         assert_eq!(write_text(&v), t);
-        assert_eq!((v.sat, v.rigs.len(), v.stored.len()), (e.sat, 4, MAX_STORED));
+        assert_eq!((v.coins, v.paid, v.rigs.len(), v.stored.len()), (e.coins, e.paid, 4, MAX_STORED));
+        assert!(!v.market.online && !v.market.live);
+        for (a, b) in v.market.quotes.iter().zip(&e.market.quotes) {
+            assert!((a.price() / b.price() - 1.0).abs() < 1e-5 && a.past.len() == WEEK);
+            assert!(a.past.iter().zip(&b.past).all(|(a, b)| (a / b - 1.0).abs() < 1e-3));
+        }
         assert_eq!(v.rigs[2].spot, e.rigs[2].spot);
         assert_eq!((v.name(2), v.rigs[2].property), ("Ç".repeat(NAME_MAX), 2));
         assert!((v.rigs[0].slots[3].unwrap().state - 0.7).abs() < 0.001);
@@ -252,22 +292,19 @@ mod tests {
         assert!(read_from(b"").is_none() && read_from(b"{\"a\":1}").is_none() && read_from("data from another mod".as_bytes()).is_none());
     }
 
-    /// An older save may be version 1, without property and name, or 2, without the trouble: removing what came later
-    /// gives the same thing.
+    /// Written by the published 0.4.3: the third as it writes, the other two cut to what the first versions wrote.
     #[test]
-    fn saves_from_versions_1_and_2_still_work() {
-        let mut e = State::new(42);
-        let spot = Some(Spot { x: -671.89, y: 1379.42, z: 2.1, heading: 0.4 });
-        e.rigs = vec![Rig { slots: [Some(Card::new(1)); 6], on: true, spot, ..Default::default() }];
-        e.sat = 77;
-        let today = write_text(&e);
-        for (version, excess) in [(2, 2), (1, 4)] {
-            let mut old: Vec<u8> = (0..today.len() / 2 - 4).map(|i| u8::from_str_radix(&today[2 * i..][..2], 16).unwrap()).collect();
-            assert_eq!(old.split_off(old.len() - excess), vec![0; excess]);
-            old[0] = version;
-            old.extend(checksum(&old).to_le_bytes());
-            let v = read_from(old.iter().map(|b| format!("{b:02X}")).collect::<String>().as_bytes()).unwrap();
-            assert_eq!((v.sat, &v.rigs, v.name(0).as_str(), v.outages.len(), v.repairs.len()), (77, &e.rigs, "Rig 1", 0, 0));
+    fn saves_from_versions_1_to_3_still_work() {
+        for (n, line) in include_str!("../tests/old_saves.txt").lines().enumerate() {
+            let e = read_from(line.as_bytes()).unwrap();
+            assert_eq!((e.coins, e.paid), ([77_000_000, 0, 0, 0, 0, 0, 0], [0.0; 7]), "version {}", n + 1);
+            assert_eq!((e.sat_total, e.sold, e.stored.len(), e.rigs[0].cards(), e.rigs[0].on), (99_000_000, 12_345, 2, 6, true));
+            assert_eq!(e.rigs[0].spot, Some(Spot { x: -671.89, y: 1379.42, z: 2.1, heading: 0.4 }));
+            let (name, trouble) = if n == 2 { ("Garage", 1) } else { ("Rig 1", 0) };
+            assert_eq!((e.name(0).as_str(), e.outages.len(), e.repairs.len()), (name, trouble, trouble));
+            assert!(e.market.online && e.market.quotes.iter().all(|q| q.past.len() == WEEK));
+            // And from here on it is written in today's version.
+            assert_eq!(read_from(write_text(&e).as_bytes()).unwrap().coins, e.coins);
         }
     }
 

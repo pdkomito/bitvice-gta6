@@ -14,11 +14,13 @@ use crate::bridge::{mm3_64, Id, Image, Bridge, Save, DELIVERY, V3};
 use crate::keys::{Key, Keys, COUNT};
 use crate::language::Language;
 use crate::screen::{Scene, Display};
+use crate::web::Web;
 use crate::glass::{in_hand, Route, Glass};
 use bitvice_core::districts::district;
 use bitvice_core::economy::{Event, State, Spot, Status, MODELS};
 use bitvice_core::figures::app_icon;
 use bitvice_core::lang::{self, n, place, plural, t};
+use bitvice_core::market::BTC;
 use bitvice_core::storage;
 use bitvice_core::menu::{Button, SHOPS, Menu, Request, Balances, Screen, dollars};
 use bitvice_core::painting::{Hints, Viewport};
@@ -131,6 +133,8 @@ pub struct Mod {
     warmed: u8,
     /// How often the random trouble happens: 1 in the game. The tests about something else set it to 0.
     pub bad_luck: f64,
+    /// The real prices of the coins.
+    pub web: Web,
 }
 
 impl Mod {
@@ -189,6 +193,7 @@ impl Mod {
             slow_frames: 0,
             warmed: 0,
             bad_luck: 1.0,
+            web: Web::default(),
         }
     }
 
@@ -309,6 +314,9 @@ impl Mod {
         };
         self.warm_up(pos);
         self.pass_time();
+        if let Some(e) = &mut self.state {
+            self.repaint |= self.web.tend(&self.p, now, &mut e.market);
+        }
         if let Some(before) = self.pocket.verify(&self.p, now) {
             self.state = Some(*before);
             self.bought = None;
@@ -421,7 +429,7 @@ impl Mod {
         self.state = match has {
             Some(true) => match storage::read_from(&data) {
                 Some(e) => {
-                    self.p.log_line(&format!("save {generation}: {} rigs, {} stored cards, {} satoshis", e.rigs.len(), e.stored.len(), e.sat));
+                    self.p.log_line(&format!("save {generation}: {} rigs, {} stored cards, {} satoshis, {} coins", e.rigs.len(), e.stored.len(), e.coins[BTC], e.coins.iter().filter(|c| **c > 0).count()));
                     self.saved = String::from_utf8_lossy(&data).into_owned();
                     Some(e)
                 }
@@ -844,7 +852,7 @@ impl Mod {
         if Self::turn(self.now, &mut self.balance_due, 1.0) {
             let s = self.pocket.balances(&self.p, self.now);
             self.repaint |= s != self.balances;
-            self.balances = s;
+            (self.balances, self.menu.balances) = (s, s);
         }
         self.repaint |= self.menu.update(dt);
         if is_writing {

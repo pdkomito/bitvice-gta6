@@ -2,6 +2,7 @@
 
 use crate::economy::*;
 use crate::lang::{capital, lang, n, place, plural, t};
+use crate::market::{COINS, LIST};
 use crate::power::grid;
 use crate::tf;
 
@@ -28,9 +29,13 @@ pub enum Screen {
     ShopRepair,
     Rig(usize),
     Slot(usize, usize),
-    /// The phone app: the home page and the three inside.
+    /// The phone app: the home page and the ones inside.
     Phone,
-    PhoneSell,
+    /// Every coin, one of them, and how much of it to buy or sell. The number is the one in `LIST`.
+    PhoneCoins,
+    PhoneCoin(u8),
+    PhoneBuy(u8),
+    PhoneSell(u8),
     PhoneRigs,
     /// A rig, from anywhere on the map: this is where one left in a home the game has closed is picked up.
     PhoneRig(usize),
@@ -41,7 +46,7 @@ pub enum Screen {
 
 impl Screen {
     pub fn on_phone(self) -> bool {
-        matches!(self, Screen::Phone | Screen::PhoneSell | Screen::PhoneRigs | Screen::PhoneRig(_) | Screen::PhoneName(_) | Screen::PhonePower)
+        matches!(self, Screen::Phone | Screen::PhoneCoins | Screen::PhoneCoin(_) | Screen::PhoneBuy(_) | Screen::PhoneSell(_) | Screen::PhoneRigs | Screen::PhoneRig(_) | Screen::PhoneName(_) | Screen::PhonePower)
     }
 }
 
@@ -51,6 +56,8 @@ pub const SHOPS: [&str; 4] = ["Electric Boulevard", "Super Friki Inc.", "ACPC", 
 pub const SHOP_KEYS: [u32; 4] = [0x6D81_D31D, 0xA7D8_1A24, 0x0EAA_5E86, 0x4C9A_DA84];
 pub const SHOP_TABS: [&str; 3] = [n("BUY"), n("SELL"), n("REPAIR")];
 pub const RIG_TABS: [&str; 2] = [n("CARDS"), n("CONTROLS")];
+/// How much of the money, or of the coin, goes in one operation, in percent.
+const PORTIONS: [u8; 4] = [10, 25, 50, 100];
 
 // The keyboard of the name page: the five lines of ten letters of `Lang::keyboard`; below, space and erase; then the save
 // and back buttons.
@@ -88,6 +95,13 @@ pub struct Balances {
     pub buckme: Option<i64>,
 }
 
+impl Balances {
+    /// The most one purchase can cost: it comes out of one of the two, never of both.
+    pub fn most(self) -> i64 {
+        self.wallet.max(self.buckme).unwrap_or(0).max(0)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     Nothing,
@@ -116,16 +130,20 @@ pub enum Action {
     Letter(char),
     EraseLetter,
     Rename(usize),
-    /// Quarters of the balance: 1, 2 or 4.
-    SellBitcoin(u8),
+    /// The coin, and the dollars to spend.
+    BuyCoin(u8, i64),
+    /// The coin, and the percentage of the balance.
+    SellCoin(u8, u8),
+    /// Let the mod read the real prices on the internet, or not.
+    ToggleOnline,
 }
 
 impl Action {
     /// What the accept button says it will do.
     pub fn verb(self) -> &'static str {
         match self {
-            Action::BuyCard(_) | Action::BuyRig => t("BUY"),
-            Action::SellCard(_) | Action::SellBitcoin(_) => t("SELL"),
+            Action::BuyCard(_) | Action::BuyRig | Action::BuyCoin(..) => t("BUY"),
+            Action::SellCard(_) | Action::SellCoin(..) => t("SELL"),
             Action::InstallCard(..) => t("INSTALL"),
             Action::Repair(_) => t("REPAIR"),
             Action::Collect => t("COLLECT"),
@@ -233,11 +251,12 @@ pub struct Menu {
     pub draft: String,
     /// The district the player is in, so that the phone can say what the power is like there.
     pub here: Option<&'static str>,
+    /// What the player can spend, to say what each part of it buys.
+    pub balances: Balances,
 }
 
-/// $4,053, as in the game.
-pub fn dollars(v: i64) -> String {
-    let n = v.unsigned_abs().to_string();
+fn with_commas(v: u64) -> String {
+    let n = v.to_string();
     let mut s = String::new();
     for (i, c) in n.chars().enumerate() {
         if i > 0 && (n.len() - i) % 3 == 0 {
@@ -245,11 +264,29 @@ pub fn dollars(v: i64) -> String {
         }
         s.push(c);
     }
-    format!("{}${s}", if v < 0 { "-" } else { "" })
+    s
 }
 
-pub fn bitcoins(sat: u64) -> String {
-    format!("{:.4}", sat as f64 / SAT as f64)
+/// $4,053, as in the game.
+pub fn dollars(v: i64) -> String {
+    format!("{}${}", if v < 0 { "-" } else { "" }, with_commas(v.unsigned_abs()))
+}
+
+/// The price of a coin, with the cents that matter: $49,364, $60.01, $0.0488.
+pub fn price(v: f64) -> String {
+    if v >= 1_000.0 { dollars(v.round() as i64) } else if v >= 1.0 { format!("${v:.2}") } else { format!("${v:.4}") }
+}
+
+/// How much of a coin, with its ticker: 0.0825 BTC, 312.50 LTC, 102,459 DOGE.
+pub fn amount(coin: usize, parts: u64) -> String {
+    let v = parts as f64 / SAT as f64;
+    let number = match parts {
+        0 => "0".into(),
+        _ if v >= 1_000.0 => with_commas(v as u64),
+        _ if v >= 10.0 => format!("{v:.2}"),
+        _ => format!("{v:.4}"),
+    };
+    format!("{number} {}", LIST[coin].ticker)
 }
 
 pub fn percent(v: f64) -> String {
@@ -268,7 +305,7 @@ fn refused(r: Refusal) -> String {
 
 impl Default for Menu {
     fn default() -> Self {
-        Menu { stack: Vec::new(), message: None, draft: String::new(), here: None }
+        Menu { stack: Vec::new(), message: None, draft: String::new(), here: None, balances: Balances::default() }
     }
 }
 
@@ -414,14 +451,37 @@ impl Menu {
                 None => e.stored.iter().enumerate().map(|(n, p)| tile(p, String::new(), Action::InstallCard(i, v, n))).collect(),
             },
             Some(Screen::Phone) => vec![
-                row(t("Sell"), "", true, Action::Open(Screen::PhoneSell)),
+                row(t("Coins"), "", true, Action::Open(Screen::PhoneCoins)),
                 row(t("Rigs"), "", true, Action::Open(Screen::PhoneRigs)),
                 row(t("Power"), if e.bill() > 0 { dollars(e.bill()) } else { String::new() }, true, Action::Open(Screen::PhonePower)),
             ],
-            Some(Screen::PhoneSell) => [(2u8, t("Sell half")), (4, t("Sell all"))].iter()
-                .map(|(q, t)| {
-                    let v = e.sale_value(e.sat / 4 * *q as u64 + if *q == 4 { e.sat % 4 } else { 0 });
-                    row(*t, dollars(v), v > 0, Action::SellBitcoin(*q))
+            Some(Screen::PhoneCoins) => (0..COINS)
+                .map(|c| row(LIST[c].name, price(e.price(c)), true, Action::Open(Screen::PhoneCoin(c as u8))))
+                .chain([
+                    row(match (e.market.online, e.market.live) {
+                        (true, true) => t("Live prices: on"),
+                        (true, false) => t("No internet: last prices"),
+                        (false, _) => t("Live prices: off"),
+                    }, "", true, Action::ToggleOnline),
+                    row(t("Back"), "", true, Action::Back),
+                ])
+                .collect(),
+            Some(Screen::PhoneCoin(c)) => vec![
+                row(t("Buy"), "", true, Action::Open(Screen::PhoneBuy(c))),
+                row(t("Sell"), "", e.coins[c as usize] > 0, Action::Open(Screen::PhoneSell(c))),
+                row(t("Back"), "", true, Action::Back),
+            ],
+            Some(Screen::PhoneBuy(c)) => PORTIONS.iter()
+                .map(|q| {
+                    let v = self.balances.most() * *q as i64 / 100;
+                    row(format!("{q}% · {}", dollars(v)), "", e.bought_with(c as usize, v) > 0, Action::BuyCoin(c, v))
+                })
+                .chain([row(t("Back"), "", true, Action::Back)])
+                .collect(),
+            Some(Screen::PhoneSell(c)) => PORTIONS.iter()
+                .map(|q| {
+                    let v = e.sale_value(c as usize, e.portion(c as usize, *q));
+                    row(format!("{q}% · {}", dollars(v)), "", v > 0, Action::SellCoin(c, *q))
                 })
                 .chain([row(t("Back"), "", true, Action::Back)])
                 .collect(),
@@ -757,17 +817,29 @@ impl Menu {
                 }
                 return Some(Request::Rebuild(i));
             }
-            Action::SellBitcoin(q) => {
-                let sat = if q == 4 { e.sat } else { e.sat / 4 * q as u64 };
-                let value = e.sale_value(sat);
+            Action::BuyCoin(coin, value) => {
+                if self.charge(value, c) {
+                    e.buy(coin as usize, value);
+                    // Back to the page of the coin, which shows what the player has now.
+                    self.stack.pop();
+                    self.say(t("Purchased"), true);
+                }
+            }
+            Action::SellCoin(coin, percent) => {
+                let parts = e.portion(coin as usize, percent);
+                let value = e.sale_value(coin as usize, parts);
                 match c.receive(value) {
                     Ok(()) => {
-                        e.sat -= sat;
-                        e.sold += value;
+                        e.sell(coin as usize, parts);
+                        self.stack.pop();
                         self.say(tf!("Sold for {value}", value = dollars(value)), true);
                     }
                     Err(r) => self.say(refused(r), false),
                 }
+            }
+            Action::ToggleOnline => {
+                e.market.online = !e.market.online;
+                e.market.live = false;
             }
         }
         None
@@ -810,7 +882,8 @@ fn why_not(screen: Screen, l: &Row) -> Option<&'static str> {
         (_, Action::Collect) => t("Not ready yet"),
         (_, Action::RemoveBad(_)) => t("No card needs repair"),
         (Screen::ShopRepair, _) | (_, Action::Open(Screen::ShopRepair)) => t("No faulty cards"),
-        (_, Action::SellBitcoin(_)) => t("No bitcoin to sell"),
+        (_, Action::SellCoin(..) | Action::Open(Screen::PhoneSell(_))) => t("Nothing to sell"),
+        (_, Action::BuyCoin(..)) => t(NO_MONEY),
         (_, Action::PayBill) => t("No bill to pay"),
         (Screen::ShopRigs, _) if l.badge == Badge::Locked => t("Buy the previous rig first"),
         (Screen::ShopRigs, _) => t("Owned"),
@@ -888,20 +961,77 @@ mod tests {
         go(&mut m, &mut e, &mut b, "Turn on");
         assert_eq!(e.status(0), Status::Mining);
         e.skip_ahead(DAY_MINUTES);
-        assert!(e.sat > 0);
+        assert!(e.coins[0] > 0);
 
         go(&mut m, &mut e, &mut b, "Pay power bill");
         assert_eq!(e.bill(), 0);
         let before = b.0;
         m.open(Screen::Phone);
-        let value = e.sale_value(e.sat);
+        let value = e.sale_value(0, e.coins[0]);
+        go(&mut m, &mut e, &mut b, "Coins");
+        go(&mut m, &mut e, &mut b, "Bitcoin");
         go(&mut m, &mut e, &mut b, "Sell");
-        go(&mut m, &mut e, &mut b, "Sell all");
-        assert_eq!((e.sat, b.0, e.sold), (0, before + value, value));
-        // Back by the button on screen and by the key: the home page, and from there the app closes.
+        go(&mut m, &mut e, &mut b, "100%");
+        assert_eq!((e.coins[0], b.0, e.sold), (0, before + value, value));
+        // Back by the button on screen and by the key: the coin, the list, the home page, and there the app closes.
+        assert_eq!(m.screen(), Some(Screen::PhoneCoin(0)));
+        assert_eq!(go(&mut m, &mut e, &mut b, "Back"), None);
         assert_eq!(go(&mut m, &mut e, &mut b, "Back"), None);
         assert_eq!(m.screen(), Some(Screen::Phone));
         assert_eq!(m.press(Button::Back, &mut e, &mut b), Some(Request::Close));
+    }
+
+    #[test]
+    fn buying_a_coin_and_selling_it_part_by_part() {
+        let (mut m, mut e, mut b) = (Menu::default(), State::new(3), Pocket(1_000, false));
+        m.open(Screen::PhoneCoins);
+        assert_eq!(m.rows(&e).len(), COINS + 2);
+        go(&mut m, &mut e, &mut b, "Dogecoin");
+        // With nothing to sell, the button is locked and says why.
+        go(&mut m, &mut e, &mut b, "Sell");
+        assert_eq!((m.screen(), m.message.as_ref().unwrap().text.as_str()), (Some(Screen::PhoneCoin(4)), "Nothing to sell"));
+        go(&mut m, &mut e, &mut b, "Buy");
+        // BuckMe has more: the parts are of what is there, and never add the two.
+        m.balances = Balances { wallet: Some(300), buckme: Some(1_000) };
+        let texts = |m: &Menu, e: &State| m.rows(e).iter().map(|l| l.text.clone()).collect::<Vec<_>>();
+        assert_eq!(texts(&m, &e), ["10% · $100", "25% · $250", "50% · $500", "100% · $1,000", "Back"]);
+        go(&mut m, &mut e, &mut b, "50%");
+        assert_eq!((b.0, e.paid[4], m.screen()), (500, 500.0, Some(Screen::PhoneCoin(4))));
+        assert!((e.in_dollars(4, e.coins[4]) - 495.0).abs() < 0.01);
+        go(&mut m, &mut e, &mut b, "Sell");
+        assert_eq!(texts(&m, &e)[3], "100% · $490");
+        go(&mut m, &mut e, &mut b, "25%");
+        assert_eq!((b.0, e.paid[4].round()), (622, 375.0));
+        go(&mut m, &mut e, &mut b, "Sell");
+        go(&mut m, &mut e, &mut b, "100%");
+        assert_eq!((b.0, e.coins, e.paid, e.sold), (989, [0; COINS], [0.0; COINS], 489));
+    }
+
+    #[test]
+    fn with_no_money_or_with_one_dollar_nothing_strange_is_bought() {
+        let (mut m, mut e, mut b) = (Menu::default(), State::new(3), Pocket(1, false));
+        for (balances, can) in [(Balances::default(), 0), (Balances { wallet: Some(-5), buckme: None }, 0), (Balances { wallet: Some(1), buckme: Some(0) }, 1)] {
+            m.open(Screen::PhoneBuy(0));
+            m.balances = balances;
+            assert_eq!(m.rows(&e).iter().filter(|l| l.can && l.action != Action::Back).count(), can);
+            go(&mut m, &mut e, &mut b, "10%");
+            assert_eq!((m.message.as_ref().unwrap().text.as_str(), e.coins[0]), (NO_MONEY, 0));
+        }
+        go(&mut m, &mut e, &mut b, "100%");
+        assert!(b.0 == 0 && e.coins[0] > 0);
+    }
+
+    #[test]
+    fn the_internet_can_be_turned_off_in_the_app() {
+        let (mut m, mut e, mut b) = (Menu::default(), State::new(3), Pocket(0, false));
+        m.open(Screen::PhoneCoins);
+        go(&mut m, &mut e, &mut b, "No internet");
+        assert!(!e.market.online);
+        go(&mut m, &mut e, &mut b, "Live prices: off");
+        assert!(e.market.online);
+        e.market.live = true;
+        go(&mut m, &mut e, &mut b, "Live prices: on");
+        assert!(!e.market.online && !e.market.live);
     }
 
     #[test]
@@ -1026,20 +1156,20 @@ mod tests {
     fn with_no_money_or_a_busy_game_nothing_changes() {
         for (balance, busy) in [(10, false), (999_999, true)] {
             let (mut m, mut e, mut b) = (Menu::default(), State::new(3), Pocket(balance, busy));
-            e.sat = SAT;
+            e.coins[0] = SAT;
             e.stored.push(Card { model: 0, state: 0.5 });
             let mut s = Rig::default();
             s.slots[0] = Some(Card { model: 3, state: 0.1 });
             e.rigs.push(s);
             e.overdue_bill = 500;
             let before = e.clone();
-            for a in [Action::BuyCard(3), Action::BuyRig, Action::Repair(0), Action::Cool(0), Action::PayBill] {
+            for a in [Action::BuyCard(3), Action::BuyRig, Action::Repair(0), Action::Cool(0), Action::PayBill, Action::BuyCoin(1, 500)] {
                 m.open(Screen::Shop(0));
                 assert_eq!(m.run_action(a, &mut e, &mut b), None);
                 assert!(!m.message.as_ref().unwrap().good, "{a:?}");
             }
             if busy {
-                m.run_action(Action::SellBitcoin(4), &mut e, &mut b);
+                m.run_action(Action::SellCoin(0, 100), &mut e, &mut b);
                 m.run_action(Action::SellCard(0), &mut e, &mut b);
             }
             assert_eq!((&e, b.0), (&before, balance));
@@ -1174,11 +1304,11 @@ mod tests {
     fn good_messages_are_short_and_none_ends_with_a_period() {
         let (mut m, mut e, mut b) = (Menu::default(), State::new(3), Pocket(500_000, false));
         e.stored = vec![Card { model: 1, state: 0.5 }; 8];
-        e.sat = SAT;
+        e.coins[0] = SAT;
         e.overdue_bill = 500;
         e.rigs.push(Rig::default());
         use Action::*;
-        for a in [BuyCard(0), BuyRig, SellCard(0), Repair(0), Fill(0), Toggle(0), ResetBreaker(0), RemoveCard(0, 0), InstallCard(0, 0, 0), Cool(0), PayBill, SellBitcoin(4)] {
+        for a in [BuyCard(0), BuyRig, SellCard(0), Repair(0), Fill(0), Toggle(0), ResetBreaker(0), RemoveCard(0, 0), InstallCard(0, 0, 0), Cool(0), PayBill, BuyCoin(1, 500), SellCoin(0, 100)] {
             m.open(Screen::Shop(0));
             m.run_action(a, &mut e, &mut b);
             let r = m.message.as_ref().unwrap();
@@ -1189,7 +1319,9 @@ mod tests {
     #[test]
     fn numbers_like_the_game() {
         assert_eq!([dollars(0), dollars(950), dollars(4_053), dollars(1_234_567), dollars(-2_500)], ["$0", "$950", "$4,053", "$1,234,567", "-$2,500"]);
-        assert_eq!(bitcoins(8_250_000), "0.0825");
+        assert_eq!(amount(2, 0), "0 SOL");
+        assert_eq!([amount(0, 8_250_000), amount(5, 31_250_000_000), amount(4, 10_245_901_639_344)], ["0.0825 BTC", "312.50 LTC", "102,459 DOGE"]);
+        assert_eq!([49_363.6, 999.0, 60.014, 0.803, 0.048_8].map(price), ["$49,364", "$999.00", "$60.01", "$0.8030", "$0.0488"]);
     }
 
     #[test]

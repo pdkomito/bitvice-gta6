@@ -96,6 +96,67 @@ pub fn coin(t: &mut Canvas, cx: f32, cy: f32, r: f32) {
     t.text("₿", cx, cy - height_px / 2.0, letter(height_px, Face::RobinStrong, (255, 255, 255, 1.0)));
 }
 
+const WHITE: Color = (255, 255, 255, 1.0);
+
+/// The symbol of each coin of `market::LIST`, drawn for the mod: a disc in the color of the coin and a simple shape.
+pub fn crypto(t: &mut Canvas, coin_number: usize, cx: f32, cy: f32, r: f32) {
+    let at = |(x, y): (f32, f32)| (cx + x * r, cy + y * r);
+    let mut disc = |edge: Color, inside: Color| {
+        t.circle(cx, cy, r, edge);
+        t.circle(cx, cy, r * 0.92, inside);
+    };
+    match coin_number {
+        0 => coin(t, cx, cy, r),
+        1 => {
+            disc((62, 86, 190, 1.0), (98, 126, 234, 1.0));
+            // A cut stone: the light side and the shadow one, above and below the waist.
+            for (points, alpha) in [
+                ([(0.0, -0.66), (0.40, 0.0), (0.0, 0.24)], 0.75),
+                ([(0.0, -0.66), (-0.40, 0.0), (0.0, 0.24)], 1.0),
+                ([(0.40, 0.12), (0.0, 0.68), (0.0, 0.36)], 0.75),
+                ([(-0.40, 0.12), (0.0, 0.68), (0.0, 0.36)], 1.0),
+            ] {
+                t.polygon(&points.map(at), (255, 255, 255, alpha));
+            }
+        }
+        2 => {
+            disc((40, 34, 62, 1.0), (20, 16, 34, 1.0));
+            // Three slanted bars; the middle one leans the other way.
+            for (y, lean, color) in [(-0.36, 1.0, (25, 251, 155, 1.0)), (0.0, -1.0, (100, 160, 215, 1.0)), (0.36, 1.0, (153, 69, 255, 1.0))] {
+                let bar = [(-0.50, 0.13), (-0.26, -0.13), (0.50, -0.13), (0.26, 0.13)];
+                t.polygon(&bar.map(|(x, dy)| at((x * lean, y + dy))), color);
+            }
+        }
+        3 => {
+            disc((20, 26, 32, 1.0), (44, 54, 64, 1.0));
+            for side in [-1.0, 1.0] {
+                let arm = [(-0.52, 0.50), (-0.20, 0.20), (0.0, 0.12), (0.20, 0.20), (0.52, 0.50)];
+                t.risk(&arm.map(|(x, y)| at((x, y * side))), r * 0.17, WHITE);
+            }
+        }
+        4 => {
+            disc((158, 128, 38, 1.0), (203, 169, 62, 1.0));
+            let height_px = r * 0.95;
+            t.text("Ð", cx, cy - height_px / 2.0, letter(height_px, Face::RobinStrong, WHITE));
+        }
+        5 => {
+            disc((34, 66, 122, 1.0), (56, 101, 172, 1.0));
+            let height_px = r * 0.95;
+            t.text("Ł", cx, cy - height_px / 2.0, letter(height_px, Face::RobinStrong, WHITE));
+        }
+        _ => {
+            disc((30, 104, 66, 1.0), (52, 158, 104, 1.0));
+            for (points, alpha) in [
+                (vec![(0.0, -0.68), (0.40, -0.08), (0.0, -0.22), (-0.40, -0.08)], 1.0),
+                (vec![(-0.40, 0.06), (0.0, -0.08), (0.40, 0.06), (0.0, 0.20)], 0.75),
+                (vec![(-0.36, 0.22), (0.0, 0.36), (0.36, 0.22), (0.0, 0.70)], 1.0),
+            ] {
+                t.polygon(&points.into_iter().map(at).collect::<Vec<_>>(), (255, 255, 255, alpha));
+            }
+        }
+    }
+}
+
 struct Key {
     gray: Vec<u8>,
     alpha: Vec<u8>,

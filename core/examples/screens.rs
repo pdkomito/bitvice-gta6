@@ -5,7 +5,7 @@
 //! The shop and the rig come out at the size of the given screen; the app comes out as on the phone glass (576 x 1024
 //! stretched). The language is one of the files in core/lang, like "fr"; without it, English.
 use bitvice_core::lang::{lang, speak, t, Lang};
-use bitvice_core::{economy::*, figures::*, menu::*, painting::*, png::png};
+use bitvice_core::{economy::*, figures::*, market::*, menu::*, painting::*, png::png};
 
 struct Frame {
     w: usize,
@@ -65,7 +65,8 @@ fn main() {
     let pad = Hints {
         accept: Hint::Pad("A"), back: Hint::Pad("B"), tab_left: Hint::Pad("LB"), tab_right: Hint::Pad("RB"), ..keyboard
     };
-    let mut e = State::new(11);
+    // Without surprises: the scenes with trouble make their own.
+    let mut e = State { bad_luck: 0.0, ..State::new(11) };
     for (i, slots) in [[Some(3), Some(3), Some(2), Some(2), Some(1), None], [Some(1), Some(1), Some(0), None, None, None], [None; 6]].iter().enumerate() {
         let mut s = Rig { on: i < 2, cooling: 2, ..Default::default() };
         // The first in an apartment; the second with a name, in a purchased house.
@@ -85,6 +86,7 @@ fn main() {
         let mut m = Menu::default();
         m.open(screen);
         m.here = Some("Crosstown");
+        m.balances = s;
         (0..tab).for_each(|_| { m.press(Button::TabRight, e, &mut Nothing); });
         press_down.iter().for_each(|b| { m.press(*b, e, &mut Nothing); });
         if let Some((text, good)) = message { m.say(t(text), good); }
@@ -123,7 +125,28 @@ fn main() {
     scene("slot-no-cards", Screen::Slot(0, 5), 0, &[], None, &keyboard, &mut new, poor);
     scene("slot-taken", Screen::Slot(0, 2), 0, &[Down], None, &keyboard, &mut e, rich);
     scene("phone", Screen::Phone, 0, &[], None, &keyboard, &mut e, rich);
-    scene("phone-sell", Screen::PhoneSell, 0, &[Down], None, &keyboard, &mut e, rich);
+    // Two weeks of prices for each coin, up and down some 1% every six hours.
+    let mut feed = Feed::default();
+    for (c, prices) in feed.prices.iter_mut().enumerate() {
+        let (mut seed, mut price) = (c as u64 * 7919 + 5, LIST[c].base);
+        *prices = Some((0..56).map(|_| {
+            seed = (seed ^ seed << 13 ^ seed >> 7).wrapping_mul(0x2545_F491_4F6C_DD1D);
+            price *= 1.0 + ((seed >> 40) as f64 / (1u64 << 24) as f64 - 0.5) * 0.04;
+            price
+        }).collect());
+    }
+    e.market.receive(&feed);
+    e.coins[0] = 8_250_000;
+    e.buy(4, 5_000);
+    e.buy(5, 12_000);
+    e.paid[5] *= 1.3;
+    scene("phone-day", Screen::Phone, 0, &[], None, &keyboard, &mut e, rich);
+    scene("phone-coins", Screen::PhoneCoins, 0, &[Down, Down, Down, Down], None, &keyboard, &mut e, rich);
+    scene("phone-coin", Screen::PhoneCoin(0), 0, &[], None, &keyboard, &mut e, rich);
+    scene("phone-coin-loss", Screen::PhoneCoin(5), 0, &[Down], Some(("Purchased", true)), &keyboard, &mut e, rich);
+    scene("phone-coin-new", Screen::PhoneCoin(2), 0, &[Down], None, &keyboard, &mut e, rich);
+    scene("phone-buy", Screen::PhoneBuy(4), 0, &[Down], None, &keyboard, &mut e, rich);
+    scene("phone-sell", Screen::PhoneSell(0), 0, &[Down, Down], None, &keyboard, &mut e, rich);
     scene("phone-rigs", Screen::PhoneRigs, 0, &[Down, Down], None, &keyboard, &mut e, rich);
     scene("phone-rig", Screen::PhoneRig(0), 0, &[Down], None, &keyboard, &mut e, rich);
     scene("phone-rig-named", Screen::PhoneRig(1), 0, &[Down], None, &keyboard, &mut e, rich);
@@ -164,7 +187,8 @@ fn main() {
     scene("phone-power", Screen::PhonePower, 0, &[], None, &keyboard, &mut e, rich);
     scene("phone-message", Screen::Phone, 0, &[], Some(("No bill to pay", false)), &keyboard, &mut e, rich);
     scene("phone-new", Screen::Phone, 0, &[], None, &keyboard, &mut new, poor);
-    scene("phone-sell-new", Screen::PhoneSell, 0, &[], None, &keyboard, &mut new, poor);
+    scene("phone-coins-offline", Screen::PhoneCoins, 0, &[Up, Up], None, &keyboard, &mut new, poor);
+    scene("phone-sell-new", Screen::PhoneSell(6), 0, &[], None, &keyboard, &mut new, poor);
 
     let mut q = Frame::new(viewport.w as usize, viewport.h as usize, gray);
     for c in paint_moving(&keyboard, viewport) {

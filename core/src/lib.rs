@@ -6,6 +6,7 @@ pub mod figures;
 pub mod storage;
 pub mod lang;
 pub mod letter;
+pub mod market;
 pub mod menu;
 pub mod painting;
 pub mod png;
