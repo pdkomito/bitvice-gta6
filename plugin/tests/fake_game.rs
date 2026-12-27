@@ -5,6 +5,7 @@
 use bitvice::game::Mod;
 use bitvice::props::CARDS;
 use bitvice::bridge::*;
+use bitvice::keys::menu_actions;
 use bitvice::glass::Route;
 use bitvice_core::economy::*;
 use bitvice_core::menu::{Balances, Screen, SHOPS};
@@ -96,6 +97,8 @@ struct Style {
     in_3d: bool,
     /// The phone moves its highlight even with the arrows of the menu disabled.
     arrows_leak: bool,
+    /// VISE hears that the old home screen is gone only 2.5 s after the phone closes, and takes it for the open one.
+    late_notice: bool,
 }
 
 /// An interior: number, name, center and meters to the wall.
@@ -107,7 +110,12 @@ struct Game {
     hand: Option<Phone>,
     /// Since when the phone is open, and until when no question finds it.
     opened_since: Option<i32>,
+    /// When the phone closed, and whether VISE lost the one that opened later.
+    closed_at: Option<i32>,
+    is_lost: bool,
     hidden_until: i32,
+    /// Until this frame, the phone in hand has no screen of the game yet.
+    screenless_until: i32,
     rooms: Vec<Room>,
     /// Each of the calls that can be heavy, with its frame; zero is a memory read.
     heavy_calls: Vec<(i32, u64)>,
@@ -187,6 +195,10 @@ struct Game {
     others_opened: usize,
     /// Actions disabled in this frame, and the arrows of the frame before.
     off: Vec<u32>,
+    /// Actions that keep their keys to themselves in this frame.
+    kept: Vec<u32>,
+    /// The interaction prompts take no key press in this frame.
+    blocked: bool,
     arrows: [bool; 2],
     point: bool,
     about: i32,
@@ -232,6 +244,7 @@ const LEAVE: u32 = 0xDE4D_21CB;
 const REMINDERS: u32 = 0x42AB_4B87;
 /// BitVice's icon on the phone's home screen, and the one above it: an app the game does not let open.
 const APP: u32 = 77;
+const PHONE: u32 = 0x4CF8_71D0;
 const FADED: u32 = 0x5E18_DE2B;
 /// Two of the texts that tell which language the game is in.
 const SHOWER: u32 = 0x5181_EBCA;
@@ -311,6 +324,13 @@ impl Game {
             *self.held_back.entry(LEAVE).or_default() += 1;
         } else {
             self.phone = false;
+        }
+    }
+
+    /// The player's phone button reached the game: it only counts with the phone closed and half a second after that.
+    fn phone_button(&mut self) {
+        if !self.phone && self.closed_at.is_none_or(|t| self.frame - t >= 15) {
+            self.open_phone(FADED);
         }
     }
 
@@ -541,7 +561,19 @@ impl Game {
                 self.disabled += 1;
                 self.off.push(a[1] as u32);
             }
+            0x11D6_124E_121B_891A => {
+                pending(2);
+                self.kept.push(a[1] as u32);
+            }
+            0xBB8C_F526_75D3_F118 => {
+                pending(1);
+                self.blocked = a[0] as u32 == 0x8646_6347;
+            }
             0xE374_C7EB_3033_87C6 => self.order = a[0] as i32,
+            0x045C_4FA1_175D_A798 if a[1] as u32 == PHONE => {
+                pending(3);
+                self.phone_button();
+            }
             0x045C_4FA1_175D_A798 => {
                 pending(3);
                 if (a[0], a[1] as u32, f32::from_bits(a[2] as u32)) != (0, 0x3085_88E6, 1.0) {
@@ -601,7 +633,7 @@ impl Game {
                 pending(3);
                 self.phone(a[0], "phone screen");
                 // As in the game: it always answers the screen it made, even with another one attached.
-                r[0] = if a[2] == 0 { GAME_SCREEN as u64 } else { u32::MAX as u64 };
+                r[0] = if a[2] == 0 && self.frame >= self.screenless_until { GAME_SCREEN as u64 } else { u32::MAX as u64 };
             }
             0x8322_B519_6D98_C143 => {
                 pending(4);
@@ -714,6 +746,8 @@ impl Game {
         // The icon above BitVice is of an app the game does not let open.
         let arrows = KEYS.with_borrow(|t| [t[TOP as usize], t[BOTTOM as usize]]);
         let off = std::mem::take(&mut self.off);
+        self.kept.clear();
+        self.blocked = false;
         for (i, action, icon) in [(0, 0x911C_B09E, FADED), (1, 0x4403_F97F, APP)] {
             let works = self.manner.arrows_leak || !off.contains(&action);
             if self.phone && works && arrows[i] && !self.arrows[i] && self.highlight != icon {
@@ -741,9 +775,15 @@ impl Game {
     fn turn_phone(&mut self, q: i32) {
         if !self.phone {
             self.back_on_pad = 0;
-            self.opened_since = None;
+            self.is_lost = false;
+            if self.opened_since.take().is_some() {
+                self.closed_at = Some(q);
+            }
         } else if self.opened_since.is_none() {
             self.opened_since = Some(q);
+        }
+        if self.closed_at.take_if(|t| q - *t >= 75).is_some() {
+            self.is_lost = self.phone && self.manner.late_notice;
         }
         let arrived = self.opened_since.is_some_and(|d| q - d >= self.manner.arrives);
         if arrived && self.player.is_some() && !self.manner.no_object && self.hand.as_ref().is_none_or(|m| m.vanishes_at <= q) {
@@ -860,11 +900,11 @@ extern "C" fn home_screen(ctx: *mut c_void, s: *mut HomeScreen) -> i32 {
         game.errors.push(format!("home screen of {} bytes", s.size));
         return 1;
     }
-    (s.is_open, s.fills) = (game.phone as u32, game.fills);
+    (s.is_open, s.fills) = ((game.phone && !game.is_lost) as u32, game.fills);
     (s.tile, s.slot) = if game.phone && game.known != 0 { (game.known, if game.known == APP { 14 } else { 10 }) } else { (0, -1) };
     0
 }
-extern "C" fn opened(ctx: *mut c_void, n: *mut i32) -> i32 { unsafe { *n = j(ctx).phone as i32 }; 0 }
+extern "C" fn opened(ctx: *mut c_void, n: *mut i32) -> i32 { unsafe { *n = (j(ctx).phone && !j(ctx).is_lost) as i32 }; 0 }
 extern "C" fn glass(_: *mut c_void, x: *mut f32, y: *mut f32, w: *mut f32, h: *mut f32) -> i32 {
     unsafe { (*x, *y, *w, *h) = (0.775, 0.445, 0.175, 0.485) };
     0
@@ -1056,10 +1096,10 @@ impl Session {
             frame: 0, player: None, heading: 0.4, interior: 0, minutes: 600, objects: vec![], incoming: vec![], next: 100, erased_count: vec![],
             wallet: 200_000, bank: 0, debits: vec![], no_buckme: false, bills: vec![], refuse_bill: false, refuse_objects: false, lag: 7, dots: vec![], icons: vec![], on_map: [0; 2], map_refuses: 0, images: HashMap::new(), contents: HashMap::new(),
             worst_loose: 0, saves: HashMap::new(), failed_name: "", generation: 1, present: 0, phone: false, launched: false, app: 0,
-            highlight: APP, known: APP, selectable: true, fills: 0, others_opened: 0, off: vec![], arrows: [false; 2],
+            highlight: APP, known: APP, selectable: true, fills: 0, others_opened: 0, off: vec![], kept: vec![], blocked: false, arrows: [false; 2],
             point: false, about: 0, locks: HashMap::new(), events: vec![], log_text: vec![], disabled: 0, errors: vec![],
-            manner: Style { no_object: false, model: PHONE_MODEL, lowers: 1, lock_leaks: false, lookup: 0, other_thing: false, arrives: 0, screen: MOD_SCREEN, in_3d: false, arrows_leak: false },
-            opened_since: None, hidden_until: 0, heavy_calls: vec![], sluggish: None,
+            manner: Style { no_object: false, model: PHONE_MODEL, lowers: 1, lock_leaks: false, lookup: 0, other_thing: false, arrives: 0, screen: MOD_SCREEN, in_3d: false, arrows_leak: false, late_notice: false },
+            opened_since: None, closed_at: None, is_lost: false, hidden_until: 0, screenless_until: 0, heavy_calls: vec![], sluggish: None,
             rooms: vec![(555, 0x6F88_FAD2_9161_0126, GARAGE, 11.0), (77, 0x7777, SHOP, 9.0), (88, 0x8888, ACPC, 9.0), (666, 0x6666, HOUSE, 8.0), (321, 0x3210, FORBIDDEN, 8.0)],
             hand: None, order: 0, draws: vec![], draws_before: vec![], target: 0, panel: None, in_panel: vec![], placed: 0, deliveries: 0,
             worst_deliveries: 0, all_deliveries: 0, other_images: 0, back_on_pad: 0, taps: vec![], in_front: true,
@@ -1705,8 +1745,7 @@ fn a_rig_in_a_closed_apartment_comes_back_by_phone() {
     p.open_on_phone();
     p.page(1, Screen::PhoneRigs);
     p.page(0, Screen::PhoneRig(0));
-    p.key(BOTTOM);
-    p.key(BOTTOM);
+    (0..3).for_each(|_| p.key(BOTTOM));
     p.key(ENTER);
     assert_eq!((p.m.screen(), p.m.message()), (Some(Screen::PhoneRigs), Some("Rig 1 is in its box with the cards")));
     assert!(p.game.phone && !p.m.is_moving(), "the phone stays in hand");
@@ -1731,7 +1770,7 @@ impl Session {
         self.open_on_phone();
         self.page(1, Screen::PhoneRigs);
         self.page(0, Screen::PhoneRig(0));
-        self.page(1, Screen::PhoneName(0));
+        self.page(2, Screen::PhoneName(0));
         self.frames(2);
     }
     /// Letters on the real keyboard: a capital is with Shift, tilde and acute are the dead keys.
@@ -1944,6 +1983,65 @@ fn the_shop_prompt_says_only_graphics_cards() {
     p.correct();
 }
 
+/// In the game, P opens the pause menu, M the map, and N is the phone.
+#[test]
+fn the_letters_of_the_name_do_nothing_else_in_the_game() {
+    const PAUSE_MAP_PHONE: [u32; 3] = [0xD82E_0BD2, 0xE31C_6A41, 0x4CF8_71D0];
+    let mut p = Session::new();
+    p.seconds(1.0);
+    p.build_up();
+    p.seconds(3.0);
+    let are_off = |p: &Session| PAUSE_MAP_PHONE.map(|a| p.game.off.contains(&a));
+    p.open_on_phone();
+    p.frames(1);
+    assert_eq!(are_off(&p), [false; 3], "on the other pages they are the game's");
+    p.page(1, Screen::PhoneRigs);
+    p.page(0, Screen::PhoneRig(0));
+    p.page(2, Screen::PhoneName(0));
+    p.frames(2);
+    assert_eq!(are_off(&p), [true; 3], "from the first moment");
+    p.type_text("pmn");
+    assert_eq!(are_off(&p), [true; 3], "and while typing");
+    assert_eq!(p.m.screen(), Some(Screen::PhoneName(0)));
+    p.put_phone_away();
+    // The mod holds the phone key for a few seconds after the phone goes away, for whoever takes it out right after.
+    p.seconds(4.0);
+    assert_eq!(are_off(&p), [false; 3], "the keys go back to the game");
+    p.correct();
+}
+
+/// In the game, E also opens the shop's own shelf and Left Ctrl also makes the player crouch.
+#[test]
+fn the_keys_of_a_full_screen_do_nothing_else_in_the_game() {
+    let mut p = Session::new();
+    p.seconds(1.0);
+    p.go(SHOP, 77);
+    let is_kept = |p: &Session| p.game.blocked && menu_actions().all(|a| p.game.kept.contains(&a));
+    let is_free = |p: &Session| !p.game.blocked && p.game.kept.is_empty();
+    assert!(is_free(&p), "with nothing open the keys are the game's");
+    p.press_prompt("CARDS");
+    for t in [TAB, TAB, BOTTOM, BACK] {
+        KEYS.with_borrow_mut(|k| k[t as usize] = true);
+        for _ in 0..5 {
+            p.frames(1);
+            assert!(is_kept(&p), "key {t:02X} held");
+        }
+        KEYS.with_borrow_mut(|k| k[t as usize] = false);
+        p.frames(3);
+        assert!(is_kept(&p), "key {t:02X} just let go");
+    }
+    assert_eq!(p.m.screen(), None);
+    p.seconds(0.3);
+    assert!(is_free(&p), "the keys go back to the game");
+    // On the phone they are the phone's own actions, and it still has to hear Back.
+    p.build_up();
+    p.open_on_phone();
+    p.frames(1);
+    assert!(is_free(&p));
+    p.put_phone_away();
+    p.correct();
+}
+
 #[test]
 fn the_first_rig_in_hand_does_not_weigh_on_a_single_frame() {
     let mut p = in_garage(|_| {});
@@ -2119,6 +2217,57 @@ fn the_keys_the_player_saved_are_used() {
     p.key(0xA2);
     p.key(0xA2);
     assert_eq!(p.m.screen(), None);
+    p.correct();
+}
+
+#[test]
+fn the_phone_opened_again_right_away_still_has_the_app() {
+    const PHONE_KEY: u8 = 0x54;
+    let press = |p: &mut Session, by_pad: bool| {
+        KEYS.with_borrow_mut(|k| k[PHONE_KEY as usize] = !by_pad);
+        BUTTONS.set(by_pad.then_some(1));
+        p.frames(1);
+        if !p.game.off.contains(&PHONE) {
+            p.game.phone_button();
+        }
+        p.frames(1);
+        KEYS.with_borrow_mut(|k| k[PHONE_KEY as usize] = false);
+        BUTTONS.set(by_pad.then_some(0));
+        p.frames(2);
+    };
+    let mut p = in_garage(|j| j.late_notice = true);
+    save_keys(&[(PHONE, PHONE_KEY as u32, 1)]);
+    for by_pad in [false, true] {
+        // A pad that has just been plugged in is noticed after a while.
+        BUTTONS.set(by_pad.then_some(0));
+        p.seconds(2.5);
+        for after in [0.6, 1.0, 2.0, 2.9, 3.5] {
+            p.open_on_phone();
+            p.paint();
+            p.put_phone_away();
+            p.seconds(after);
+            press(&mut p, by_pad);
+            p.seconds(1.5);
+            assert_eq!((p.game.phone, p.game.is_lost), (after >= 2.0, false), "{after} {by_pad}");
+            p.seconds(3.0);
+            assert!(p.game.phone && !p.game.is_lost, "{after} {by_pad}: {:#?}", p.game.log_text);
+            p.game.launched = true;
+            p.frames(3);
+            assert_eq!(p.m.screen(), Some(Screen::Phone), "{after} {by_pad}");
+            p.put_phone_away();
+            p.seconds(4.0);
+            assert!(!p.game.phone, "nobody asked for it");
+            assert!(!p.game.off.contains(&PHONE), "the button is the game's again");
+            p.correct();
+        }
+    }
+    // Too soon, the game itself ignores the button. Holding it from before does not count either.
+    p.open_on_phone();
+    p.paint();
+    p.put_phone_away();
+    press(&mut p, false);
+    p.seconds(5.0);
+    assert!(!p.game.phone);
     p.correct();
 }
 
@@ -2354,7 +2503,7 @@ fn make_chaos(seed: u64, frames: usize, in_3d: bool) {
                     no_object: rare(chance(5)), model: if rare(chance(5)) { 0xCE11 } else { PHONE_MODEL },
                     lowers: chance(5) as u8, lock_leaks: rare(chance(4)),
                     lookup: chance(4) as usize, other_thing: rare(chance(2)), arrives: [0, 0, 9, 40, 60][chance(5) as usize], screen: MOD_SCREEN,
-                    arrows_leak: rare(chance(4)),
+                    arrows_leak: rare(chance(4)), late_notice: rare(chance(3)),
                 };
             }
             140 => p.game.in_front = chance(4) != 0,
@@ -2413,7 +2562,7 @@ fn make_chaos(seed: u64, frames: usize, in_3d: bool) {
                 p.frames(5);
                 (0..100).for_each(|_| if p.m.is_opening() { p.frames(1) });
                 let which = chance(4) as usize;
-                for (n, wanted) in [(1, Screen::Phone), (which, Screen::PhoneRigs), (1, Screen::PhoneRig(which))] {
+                for (n, wanted) in [(1, Screen::Phone), (which, Screen::PhoneRigs), (2, Screen::PhoneRig(which))] {
                     if p.m.screen() == Some(wanted) {
                         (0..n).for_each(|_| p.key(BOTTOM));
                         p.key(ENTER);
@@ -2442,7 +2591,7 @@ fn make_chaos(seed: u64, frames: usize, in_3d: bool) {
         p.frames(1);
         match p.m.screen() {
             Some(Screen::Shop(_) | Screen::ShopCards | Screen::ShopRigs | Screen::ShopSell | Screen::ShopRepair) => seen[0] += 1,
-            Some(Screen::Rig(_) | Screen::Slot(..)) => seen[1] += 1,
+            Some(Screen::Rig(_) | Screen::Slot(..) | Screen::Mine(_)) => seen[1] += 1,
             Some(_) => seen[2] += 1,
             None => seen[3] += p.m.is_moving() as usize,
         }
@@ -2813,6 +2962,41 @@ fn a_phone_gone_for_a_few_frames_does_not_blank_the_glass() {
 }
 
 #[test]
+fn a_phone_remade_by_the_game_gets_the_app_back() {
+    // It happens when something takes the player's hands off the phone: the one that comes back is another, and for a
+    // while it has no screen.
+    let remade = |p: &mut Session, frames: i32| {
+        p.game.hidden_until = p.game.frame + 28;
+        p.frames(16);
+        p.game.hand = None;
+        p.game.screenless_until = p.game.frame + frames;
+    };
+    let mut p = in_garage(|_| {});
+    p.open_on_phone();
+    p.paint();
+    remade(&mut p, 50);
+    p.seconds(2.5);
+    assert_eq!((p.m.route(), p.game.on_glass(), p.game.loose(), p.game.placed), (Some(Route::Glass), 2, 0, 2), "{:#?}", p.game.log_text);
+    assert_eq!(p.log_text("cannot swap"), 0, "{:#?}", p.game.log_text);
+    // With no screen for long, the app goes to the fixed place, and only in this opening.
+    remade(&mut p, 100_000);
+    p.seconds(4.0);
+    assert_eq!((p.m.route(), p.game.on_glass(), p.game.loose()), (Some(Route::Screen), 0, 2), "{:#?}", p.game.log_text);
+    assert_eq!(p.log_text("cannot swap"), 1, "{:#?}", p.game.log_text);
+    p.put_phone_away();
+    p.seconds(1.0);
+    p.game.screenless_until = 0;
+    p.open_on_phone();
+    p.paint();
+    p.seconds(0.2);
+    assert_eq!((p.m.route(), p.game.on_glass(), p.game.loose()), (Some(Route::Glass), 2, 0), "{:#?}", p.game.log_text);
+    p.put_phone_away();
+    p.seconds(1.0);
+    assert_eq!(p.game.leftovers(), [""; 0]);
+    p.correct();
+}
+
+#[test]
 fn the_extra_key_switches_the_glass_path() {
     let mut p = in_garage(|_| {});
     p.open_on_phone();
@@ -3046,7 +3230,7 @@ fn the_3d_cards_follow_the_slots() {
     // In hand, only the server moves; once placed again, they come back.
     p.press_prompt("RIG");
     p.key(TAB);
-    (0..5).for_each(|_| p.key(BOTTOM)); // change place
+    (0..6).for_each(|_| p.key(BOTTOM)); // change place
     p.key(ENTER);
     p.seconds(2.0);
     assert!(p.m.is_moving(), "{:?}", p.m.screen());
@@ -3352,7 +3536,7 @@ fn the_rig_is_on_the_map_only_for_someone_inside_the_property() {
     p.press_prompt("RIG");
     let stale = p.e().rigs[0].spot;
     p.key(TAB);
-    (0..5).for_each(|_| p.key(BOTTOM)); // change place
+    (0..6).for_each(|_| p.key(BOTTOM)); // change place
     p.key(ENTER);
     assert!(p.m.is_moving(), "{:?}", p.m.screen());
     p.seconds(0.5);
@@ -3576,5 +3760,54 @@ fn turned_off_in_the_app_nothing_goes_online() {
     p.page(0, Screen::PhoneCoins);
     until_answered(&mut p, &CALLS, 2);
     p.put_phone_away();
+    p.correct();
+}
+
+#[test]
+fn the_coin_of_a_rig_is_chosen_mined_and_kept_in_the_save() {
+    let mut p = Session::new();
+    p.seconds(1.0);
+    p.build_up();
+    // At the rig, from the list of the controls.
+    p.press_prompt("RIG");
+    p.key(TAB);
+    p.page(1, Screen::Rig(0)); // fill slots
+    p.page(2, Screen::Mine(0));
+    p.paint();
+    p.page(1, Screen::Rig(0));
+    assert_eq!((p.m.message(), p.e().rigs[0].coin), (Some("Will mine Dogecoin"), 4));
+    p.key(BACK);
+    p.pass_hours(30);
+    assert!(p.e().coins[4] > 0 && p.e().coins[0] == 0, "{:?}", p.e().coins);
+    // On the phone, starting on the coin of now.
+    p.open_on_phone();
+    p.page(1, Screen::PhoneRigs);
+    p.page(0, Screen::PhoneRig(0));
+    p.page(1, Screen::PhoneMine(0));
+    p.paint();
+    p.page(2, Screen::PhoneRig(0));
+    assert_eq!((p.m.message(), p.e().rigs[0].coin, p.e().rigs[0].block), (Some("Will mine Ethereum Classic"), 6, 0.0));
+    p.put_phone_away();
+    p.seconds(6.0);
+    // Loading that save brings the coin, its block and the difficulties back.
+    let difficulty = p.e().market.quotes[6].difficulty;
+    p.game.generation += 1;
+    p.seconds(6.0);
+    assert_eq!(p.e().rigs[0].coin, 6);
+    assert!((p.e().market.quotes[6].difficulty - difficulty).abs() < 1e-6);
+    for wanted in ["rig 1 now mines Dogecoin", "first block of Dogecoin: 2,500 DOGE from rig 1", "difficulty of the day: BTC ", "rigs on [ETC]; difficulty: BTC "] {
+        assert!(p.log_text(wanted) >= 1, "missing from the log: {wanted}\n{:#?}", p.game.log_text);
+    }
+    p.correct();
+}
+
+#[test]
+fn the_shop_charges_the_price_the_market_makes() {
+    let mut p = Session::new();
+    p.seconds(1.0);
+    p.m.state_mut().unwrap().market.quotes.iter_mut().for_each(|q| q.real = q.average * 1.2);
+    p.go(STREET, 0);
+    p.build_up();
+    assert_eq!(p.game.wallet, 200_000 - 4 * 720 - 5_000, "cards 20% above, the rig at its price");
     p.correct();
 }

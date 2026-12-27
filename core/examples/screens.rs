@@ -120,7 +120,7 @@ fn main() {
     scene("shop-sell", Screen::ShopSell, 0, &[Right], None, &keyboard, &mut e, rich);
     scene("shop-sell-empty", Screen::ShopSell, 0, &[], None, &keyboard, &mut new, poor);
     scene("rig-cards", Screen::Rig(0), 0, &[Down], None, &keyboard, &mut e, rich);
-    scene("rig-controls", Screen::Rig(0), 1, &[Down, Down, Down], Some(("Not enough money", false)), &keyboard, &mut e, rich);
+    scene("rig-controls", Screen::Rig(0), 1, &[Down, Down, Down, Down], Some(("Not enough money", false)), &keyboard, &mut e, rich);
     scene("slot-empty", Screen::Slot(0, 5), 0, &[Right], None, &keyboard, &mut e, rich);
     scene("slot-no-cards", Screen::Slot(0, 5), 0, &[], None, &keyboard, &mut new, poor);
     scene("slot-taken", Screen::Slot(0, 2), 0, &[Down], None, &keyboard, &mut e, rich);
@@ -149,6 +149,16 @@ fn main() {
     scene("phone-sell", Screen::PhoneSell(0), 0, &[Down, Down], None, &keyboard, &mut e, rich);
     scene("phone-rigs", Screen::PhoneRigs, 0, &[Down, Down], None, &keyboard, &mut e, rich);
     scene("phone-rig", Screen::PhoneRig(0), 0, &[Down], None, &keyboard, &mut e, rich);
+    scene("phone-mine", Screen::PhoneMine(0), 0, &[Down, Down], None, &keyboard, &mut e, rich);
+    scene("rig-mine", Screen::Mine(0), 0, &[Down], None, &keyboard, &mut e, rich);
+    scene("rig-controls-day", Screen::Rig(0), 1, &[Down, Down, Down], None, &keyboard, &mut e, rich);
+    scene("shop-cards-day", Screen::ShopCards, 0, &[Right], None, &keyboard, &mut e, rich);
+    scene("shop-sell-day", Screen::ShopSell, 0, &[Right], None, &keyboard, &mut e, rich);
+    let mut other = e.clone();
+    other.mine(1, 6);
+    other.rigs[1].slots = [None; 6];
+    scene("phone-mine-no-cards", Screen::PhoneMine(1), 0, &[], None, &keyboard, &mut other, rich);
+    scene("phone-rig-etc", Screen::PhoneRig(1), 0, &[Down], Some(("Paid", true)), &keyboard, &mut other, rich);
     scene("phone-rig-named", Screen::PhoneRig(1), 0, &[Down], None, &keyboard, &mut e, rich);
     scene("phone-name-new", Screen::PhoneRig(0), 0, &[Down, Accept], None, &keyboard, &mut e, rich);
     scene("phone-name", Screen::PhoneRig(1), 0, &[Down, Accept, Down, Down, Down, Down, Down], None, &keyboard, &mut e, rich);
@@ -160,6 +170,7 @@ fn main() {
         // The worst name instead of the most common longest one.
         (s.name, s.property, s.spot) = ("W".repeat(NAME_MAX), 12, Some(Spot { x: 1000.0, y: -1700.0, ..Default::default() }));
     }
+    four.rigs.iter_mut().for_each(|s| s.coin = 6);
     println!("{}", four.local(0));
     scene("phone-worst-list", Screen::PhoneRigs, 0, &[Down], None, &keyboard, &mut four, rich);
     scene("phone-worst-rig", Screen::PhoneRig(1), 0, &[], None, &keyboard, &mut four, rich);

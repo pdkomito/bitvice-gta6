@@ -1,10 +1,10 @@
 <div align="center">
 
-![BitVice: bitcoin mining inside GTA VI](docs/images/cover.jpg)
+![BitVice: crypto mining inside GTA VI](docs/images/cover.jpg)
 
-![version 0.5.0](https://img.shields.io/badge/version-0.5.0-f7931a?style=for-the-badge)
+![version 0.5.1](https://img.shields.io/badge/version-0.5.1-f7931a?style=for-the-badge)
 ![GTA VI 1.0.2.1](https://img.shields.io/badge/GTA_VI-1.0.2.1-5b1a73?style=for-the-badge)
-![VISE 0.9.8](https://img.shields.io/badge/VISE-0.9.8-5b1a73?style=for-the-badge)
+![VISE 1.0.0 or newer](https://img.shields.io/badge/VISE-1.0.0%2B-5b1a73?style=for-the-badge)
 ![13 languages](https://img.shields.io/badge/languages-13-5b1a73?style=for-the-badge)
 ![MIT license](https://img.shields.io/badge/license-MIT-32194c?style=for-the-badge)
 
@@ -12,7 +12,7 @@
 
 </div>
 
-Buy graphics cards, set up mining rigs at home and mine bitcoin in story mode. You look after the power, the heat and the cards that burn out, and trade seven coins in an app inside the in-game phone, at prices that follow the real market.
+Buy graphics cards, set up mining rigs at home and mine crypto in story mode. You look after the power, the heat and the cards that burn out, and trade seven coins in an app inside the in-game phone, at prices that follow the real market.
 
 ![A rig in a house, with its icon on the minimap; the game is in Portuguese](docs/images/in-game.jpg)
 
@@ -22,6 +22,7 @@ Buy graphics cards, set up mining rigs at home and mine bitcoin in story mode. Y
 - **Up to four rigs**, six slots each, in any house, apartment or garage.
 - **BitVice**, an app inside the in-game phone: coins, charts, rigs and the power bill.
 - **Seven coins to buy and sell**: Bitcoin, Ethereum, Solana, XRP, Dogecoin, Litecoin and Ethereum Classic. [Real prices, livelier](#the-market).
+- **Four coins to mine**, one per rig: Bitcoin, Dogecoin, Litecoin or Ethereum Classic. [The best one changes every day](#what-to-mine).
 - **Power that depends on the district**: rich areas carry more load and charge more; poor areas are cheap, but the power goes out.
 - **Real trouble**: tripped breakers, outages, heat, wear and burned cards, repaired at the store.
 - **Everything lives in your save.** Load an older save and the mining goes back with it.
@@ -39,19 +40,19 @@ The translations have not been reviewed by native speakers yet. Found something 
 ## Requirements
 
 1. GTA VI 1.0.2.1, from your own copy of the game, which is not included.
-2. [VISE](https://github.com/letilav0/VISE/releases) installed. Tested on 0.9.8.
+2. [VISE](https://github.com/letilav0/VISE/releases) 1.0.0 or newer installed. Tested on 1.1.0.
 
 Offline story mode only.
 
 ## Install
 
 1. **Close the game** and back up your save folder.
-2. Download `BitVice-0.5.0.zip` from [Releases](https://github.com/pdkomito/bitvice-gta6/releases/latest).
+2. Download `BitVice-0.5.1.zip` from [Releases](https://github.com/pdkomito/bitvice-gta6/releases/latest).
 3. Open your VISE folder, the one with `vise_core.dll`.
 4. Extract the ZIP there and let it merge the `plugins` and `mods` folders. You should have `plugins/bitvice.asi` and eight `bitvice_card_*` files in `mods/stream/addon`.
 5. Start the game and load a save.
 
-**Did it work?** `vise.log`, in the same folder, has the line `bitvice: version 0.5.0 loaded`, and the BitVice app is on the phone.
+**Did it work?** `vise.log`, in the same folder, has the line `bitvice: version 0.5.1 loaded`, and the BitVice app is on the phone.
 
 Coming from 0.4.1? Read [Update and remove](#update-and-remove) first.
 
@@ -59,7 +60,7 @@ Coming from 0.4.1? Read [Update and remove](#update-and-remove) first.
 
 1. **Buy.** Go to Electric Boulevard, Super Friki Inc., ACPC or Simply Sound and pick **GRAPHICS CARDS** at the computer shelf. Get a mining rig and some cards.
 2. **Place it.** Inside a house or garage, open the phone, then **BitVice → Rigs → Place here**, and choose the spot.
-3. **Fill it and turn it on.** Walk up to the rig and interact. **CARDS** fills the slots; **CONTROLS** has the power switch, cooling and moving.
+3. **Fill it and turn it on.** Walk up to the rig and interact. **CARDS** fills the slots; **CONTROLS** has the power switch, the coin to mine, cooling and moving.
 4. **Trade.** What you mine lands in BitVice. In **Coins**, pick one to see its week, what you paid and your profit, then **Buy** or **Sell** 10%, 25%, 50% or all of it. Each trade costs 1%.
 5. **Pay the power bill** in **BitVice → Power**. Three days without paying and the power is cut.
 
@@ -78,6 +79,8 @@ Coming from 0.4.1? Read [Update and remove](#update-and-remove) first.
 
 Rigs cost $5,000, $12,000, $25,000 and $50,000, in that order.
 
+Card prices follow the market, up to 20% above or below the table: when mining pays well, everyone wants a card. New cards, used ones and repairs move together, and the store shows the change of the day.
+
 <table>
 <tr>
 <td><img src="docs/images/shop-cards.jpg" alt="Buying a graphics card"></td>
@@ -88,9 +91,17 @@ Rigs cost $5,000, $12,000, $25,000 and $50,000, in that order.
 ### The market
 
 - Prices come from the real market every five minutes, and their moves are **five times larger** in the game: if a coin is 1% above its average of the week, in the game it is 5% above.
-- A game price never leaves the range between half and twice the real one.
-- Mining pays about the same at any price of bitcoin. What changes your profit is when you sell.
+- A price in the game never leaves the range between half and twice the real one.
 - **Without internet** the last prices stay, and the game moves them a little on its own. You can also turn it off in **BitVice → Coins → Live prices**.
+
+### What to mine
+
+Pick the coin of each rig in **BitVice → Rigs → Mine**, or at the rig, in **CONTROLS → Coin to mine**. The list shows what each one would make in a day.
+
+- Each coin has a **difficulty** that changes every game day, from 80% to 125%. The best coin today may not be the best tomorrow.
+- A coin above its average of the week pays more, and one below it pays less.
+- Changing coins loses the block in progress. The bar **NEXT BLOCK** shows how far it is.
+- Over the months it evens out: a card pays for itself in about the same time at any price of bitcoin.
 
 ### Power by district
 
@@ -132,6 +143,7 @@ BitVice shows the local power before you place a rig. Rigs in the same home shar
 | Symptom | Check |
 | --- | --- |
 | BitVice is not on the phone | Look for `bitvice: version` in `vise.log`. If it is missing, `bitvice.asi` is not in `plugins`. |
+| The app opens only some of the time | Update VISE to 1.0.0 or newer. Older versions lose track of the phone's home screen. |
 | No cards inside the rig | `vise-vfs.asi` must be in `plugins`, not in `plugins/.disabled`. The rest of the mod works without it. |
 | "Place here" refuses | You must be inside the home. Stores, hotels, motels and rooftops do not count. |
 | The store will not sell | It has to be open. |

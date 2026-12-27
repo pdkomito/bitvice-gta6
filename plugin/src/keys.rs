@@ -2,6 +2,7 @@
 //!
 //! The game keeps a table of actions; the one of each menu action is right below. Everything is read only.
 
+use crate::controls::PHONE;
 use crate::typing::is_text;
 use crate::bridge::{Outside, Bridge};
 use bitvice_core::figures::{has_key, Hint};
@@ -50,6 +51,11 @@ const ACTIONS: [Action; COUNT] = [
     action("left", &[0xAD7F_CC5B], 0x25, 0x0004, Hint::Key(0x25)),
     action("right", &[0x65F9_EC5B], 0x27, 0x0008, Hint::Key(0x27)),
 ];
+
+/// The game actions behind the buttons of the menu.
+pub fn menu_actions() -> impl Iterator<Item = u32> {
+    ACTIONS.iter().flat_map(|a| a.actions.iter().copied())
+}
 
 const THIS_VERSION_ONLY: (u64, &[u8]) = (0x0677_FB61, b"OceanWaveSim");
 const TABLE: u64 = 0x0AB7_7B90;
@@ -107,7 +113,8 @@ impl Reader {
         spare
     }
 
-    fn saved_keys(&self, base: u64) -> Option<[Vec<u8>; COUNT]> {
+    /// The keys of the menu actions and the one of the phone.
+    fn saved_keys(&self, base: u64) -> Option<([Vec<u8>; COUNT], Vec<u8>)> {
         let badge: [u8; 12] = self.read_from(base + THIS_VERSION_ONLY.0)?;
         if badge != THIS_VERSION_ONLY.1 {
             return None;
@@ -115,17 +122,18 @@ impl Reader {
         let table = base + TABLE;
         let how_many = self.u32(table + 0x30).filter(|n| (1..=1024).contains(n))?;
         let (groups, actions) = (self.u64(table + 0x38)?, self.u64(table + 0x48)?);
-        Some(std::array::from_fn(|i| {
-            ACTIONS[i].actions.iter()
-                .filter_map(|a| self.of_action(actions + self.number(*a, groups, how_many)? as u64 * 0x160))
-                .collect()
-        }))
+        let of = |list: &[u32]| {
+            list.iter().filter_map(|a| self.of_action(actions + self.number(*a, groups, how_many)? as u64 * 0x160)).collect()
+        };
+        Some((std::array::from_fn(|i| of(ACTIONS[i].actions)), of(&[PHONE])))
     }
 }
 
 pub struct Keys {
     shows: [u8; COUNT],
     bound: [Vec<u8>; COUNT],
+    /// The key that opens the phone; empty while it is not known.
+    phone: Vec<u8>,
     read_at: f64,
     /// The pad is what is in hand.
     pub pad: bool,
@@ -144,6 +152,7 @@ impl Default for Keys {
         Keys {
             shows: std::array::from_fn(|i| ACTIONS[i].default_key),
             bound: std::array::from_fn(|i| vec![ACTIONS[i].default_key]),
+            phone: vec![],
             read_at: f64::NEG_INFINITY,
             pad: false,
             key_at: f64::NEG_INFINITY,
@@ -162,10 +171,11 @@ impl Keys {
             return;
         }
         self.read_at = now;
-        let Some(saved_keys) = Reader(p.outside).saved_keys(p.game_base()) else {
+        let Some((saved_keys, phone)) = Reader(p.outside).saved_keys(p.game_base()) else {
             p.log_once(1, "could not read the player's keys: using the game's defaults");
             return;
         };
+        self.phone = phone;
         let before = self.shows;
         let lady = |t: u8| saved_keys.iter().position(|s| s.contains(&t));
         for i in 0..COUNT {
@@ -179,7 +189,7 @@ impl Keys {
         }
         if self.shows != before || p.first_time(2) {
             let t: Vec<String> = (0..COUNT).map(|i| format!("{}={:02X}", ACTIONS[i].name, self.shows[i])).collect();
-            p.log_line(&format!("player's keys: {}", t.join(" ")));
+            p.log_line(&format!("player's keys: {} phone={:02X?}", t.join(" "), self.phone));
         }
     }
 
@@ -225,14 +235,28 @@ impl Keys {
         let front = (p.outside.in_front)();
         let button = |t: u8| self.typing.is_none_or(|is_typing| !is_text(t, is_typing));
         let keyboard: [bool; COUNT] = std::array::from_fn(|i| front && self.bound[i].iter().any(|t| button(*t) && (p.outside.key)(*t)));
-        let mut buttons = 0;
+        let (buttons, sticks) = self.pad_buttons(p, now, front);
+        let buttons = buttons | sticks;
+        std::array::from_fn(|i| keyboard[i] || buttons & ACTIONS[i].button != 0)
+    }
+
+    /// The button that opens the phone is down now. On the pad it is the D-pad only: the stick makes the player walk.
+    pub fn phone_down(&mut self, p: &Bridge, now: f64) -> bool {
+        const D_PAD_UP: u16 = 0x0001;
+        let front = (p.outside.in_front)();
+        front && self.phone.iter().any(|t| (p.outside.key)(*t)) || self.pad_buttons(p, now, front).0 & D_PAD_UP != 0
+    }
+
+    /// The pad buttons that are down, and the ones the left stick stands for.
+    fn pad_buttons(&mut self, p: &Bridge, now: f64, front: bool) -> (u16, u16) {
+        let (mut buttons, mut sticks) = (0, 0);
         if front && now >= self.next_pad {
             match (p.outside.pad)() {
                 Some((b, x, y)) => {
                     const FAR: i16 = 19_000;
                     buttons = b;
                     for (yes, bit) in [(y > FAR, 1), (y < -FAR, 2), (x < -FAR, 4), (x > FAR, 8)] {
-                        buttons |= if yes { bit } else { 0 };
+                        sticks |= if yes { bit } else { 0 };
                     }
                 }
                 // Asking for a pad that does not exist is slow.
@@ -245,11 +269,11 @@ impl Keys {
             self.key_at = now;
             self.pad = false;
         }
-        let pad_counts = now - self.key_at > 0.3;
-        if buttons != 0 && pad_counts {
-            self.pad = true;
+        if now - self.key_at <= 0.3 {
+            return (0, 0);
         }
-        std::array::from_fn(|i| keyboard[i] || pad_counts && buttons & ACTIONS[i].button != 0)
+        self.pad |= buttons | sticks != 0;
+        (buttons, sticks)
     }
 
     /// The presses of this frame, with repeat for whoever holds a key.

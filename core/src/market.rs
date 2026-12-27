@@ -12,17 +12,24 @@ pub struct Coin {
     pub ticker: &'static str,
     /// Around the real price when this version came out: what counts until the first answer from the internet.
     pub base: f64,
+    /// What each closed block pays, in hundred-millionths of the coin. The ones with 0 are not mined, as in real life.
+    pub block: u64,
 }
 
 pub const LIST: [Coin; COINS] = [
-    Coin { name: "Bitcoin", ticker: "BTC", base: 49_000.0 },
-    Coin { name: "Ethereum", ticker: "ETH", base: 1_600.0 },
-    Coin { name: "Solana", ticker: "SOL", base: 60.0 },
-    Coin { name: "XRP", ticker: "XRP", base: 0.8 },
-    Coin { name: "Dogecoin", ticker: "DOGE", base: 0.05 },
-    Coin { name: "Litecoin", ticker: "LTC", base: 42.0 },
-    Coin { name: "Ethereum Classic", ticker: "ETC", base: 4.9 },
+    Coin { name: "Bitcoin", ticker: "BTC", base: 49_000.0, block: 250_000 },
+    Coin { name: "Ethereum", ticker: "ETH", base: 1_600.0, block: 0 },
+    Coin { name: "Solana", ticker: "SOL", base: 60.0, block: 0 },
+    Coin { name: "XRP", ticker: "XRP", base: 0.8, block: 0 },
+    Coin { name: "Dogecoin", ticker: "DOGE", base: 0.05, block: 250_000_000_000 },
+    Coin { name: "Litecoin", ticker: "LTC", base: 42.0, block: 300_000_000 },
+    Coin { name: "Ethereum Classic", ticker: "ETC", base: 4.9, block: 2_500_000_000 },
 ];
+
+/// The coins a rig can mine, as numbers in the list.
+pub fn mined() -> impl Iterator<Item = usize> {
+    (0..COINS).filter(|c| LIST[*c].block > 0)
+}
 
 /// How many times larger the moves are in the game.
 const TIMES: i32 = 5;
@@ -34,6 +41,10 @@ const HOURS: u32 = 6;
 const DAY: usize = 24 / HOURS as usize;
 /// The prices to ask for: a week to show, and the one before it for the averages.
 const ASKED: usize = 2 * WEEK;
+/// The hardest day to mine a coin takes this many times the work of an ordinary one, and the easiest, as many times less.
+pub const HARDEST: f64 = 1.25;
+/// The most the graphics cards go up or down with the market, in percent.
+const CARDS_LIMIT: f64 = 20.0;
 
 /// The real price with its distance from the average multiplied.
 fn amplified(real: f64, average: f64) -> f64 {
@@ -45,6 +56,11 @@ fn average(prices: &[f64]) -> f64 {
     (prices.iter().map(|p| p.ln()).sum::<f64>() / prices.len() as f64).exp()
 }
 
+/// A draw from almost a normal curve, of width 1: the sum of three even ones.
+fn normal(chance: &mut impl FnMut() -> f64) -> f64 {
+    (chance() + chance() + chance() - 1.5) * 2.0
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Quote {
     /// The last real price known, and the average of the seven days before it.
@@ -54,11 +70,13 @@ pub struct Quote {
     pub sway: f64,
     /// The game's prices of the last week, one every six hours; the last is the newest.
     pub past: Vec<f64>,
+    /// How hard the coin is to mine today: 1 is an ordinary day.
+    pub difficulty: f64,
 }
 
 impl Quote {
     fn new(coin: &Coin) -> Self {
-        Quote { real: coin.base, average: coin.base, sway: 0.0, past: Vec::new() }
+        Quote { real: coin.base, average: coin.base, sway: 0.0, past: Vec::new(), difficulty: 1.0 }
     }
 
     pub fn price(&self) -> f64 {
@@ -109,15 +127,31 @@ impl Market {
         let (stays, shake) = if self.live { (0.9, 0.0035) } else { (0.98, 0.012) };
         self.hours = if self.live { 0 } else { self.hours + 1 };
         for q in &mut self.quotes {
-            // Sum of three draws: almost a normal curve, of width 1.
-            let draw = (chance() + chance() + chance() - 1.5) * 2.0;
-            q.sway = q.sway * stays + draw * shake;
+            q.sway = q.sway * stays + normal(&mut chance) * shake;
             if self.hours == HOURS {
                 q.past.push(q.price());
                 q.past.drain(..q.past.len().saturating_sub(WEEK));
             }
         }
         self.hours %= HOURS;
+    }
+
+    /// One game day goes by, and each coin gets easier or harder to mine: the one that pays the most today may not be
+    /// the one of tomorrow.
+    pub fn day(&mut self, mut chance: impl FnMut() -> f64) {
+        for c in mined() {
+            let q = &mut self.quotes[c];
+            let next = q.difficulty.ln() * 0.6 + normal(&mut chance) * 0.12;
+            q.difficulty = next.exp().clamp(1.0 / HARDEST, HARDEST);
+        }
+    }
+
+    /// How much more, or less, a graphics card costs today, in percent: when mining pays well everyone wants one. Only
+    /// the real market counts, not the game's own tremble: the shop does not change its prices every hour.
+    pub fn cards(&self) -> i64 {
+        let above = |c: usize| (amplified(self.quotes[c].real, self.quotes[c].average) / self.quotes[c].average).ln();
+        let heat = mined().map(above).sum::<f64>() / mined().count() as f64;
+        (((heat / 2.0).exp() - 1.0) * 100.0).clamp(-CARDS_LIMIT, CARDS_LIMIT).round() as i64
     }
 
     /// The real prices arrived.
@@ -296,6 +330,51 @@ mod tests {
         }
         let end = money + coins * 0.99;
         assert!(trades > 10 && end < 1.5, "{trades} trades in a game year made {end}");
+    }
+
+    #[test]
+    fn four_coins_are_mined_and_their_blocks_are_worth_about_the_same() {
+        assert_eq!(mined().map(|c| LIST[c].ticker).collect::<Vec<_>>(), ["BTC", "DOGE", "LTC", "ETC"]);
+        for c in mined() {
+            let worth = LIST[c].block as f64 / 1e8 * LIST[c].base;
+            assert!((115.0..135.0).contains(&worth), "{}: {worth}", LIST[c].name);
+        }
+    }
+
+    #[test]
+    fn the_difficulty_wanders_inside_its_limits_and_the_best_coin_changes() {
+        let (mut m, mut chance) = (Market::default(), luck(31));
+        let (mut sum, mut changes, mut best) = (0.0, 0, 0);
+        for _ in 0..5_000 {
+            m.day(&mut chance);
+            assert!(m.quotes.iter().all(|q| (0.8..=1.25).contains(&q.difficulty)));
+            assert!([1, 2, 3].iter().all(|c| m.quotes[*c].difficulty == 1.0), "nobody mines these");
+            sum += m.quotes[BTC].difficulty.ln();
+            let easiest = mined().min_by(|a, b| m.quotes[*a].difficulty.total_cmp(&m.quotes[*b].difficulty)).unwrap();
+            changes += (easiest != best) as usize;
+            best = easiest;
+        }
+        assert!((sum / 5_000.0).abs() < 0.02, "on average it is an ordinary day: {}", sum / 5_000.0);
+        assert!((1_500..3_500).contains(&changes), "the easiest changed {changes} times");
+    }
+
+    #[test]
+    fn cards_follow_the_real_market_up_to_a_fifth() {
+        let mut m = Market::default();
+        assert_eq!(m.cards(), 0);
+        // The game's own tremble does not reach the shop.
+        let mut chance = luck(3);
+        (0..500).for_each(|_| m.hour(&mut chance));
+        assert_eq!(m.cards(), 0);
+        // Everything 3% above the average of the week is 16% above in the game, and half of that at the shop.
+        for (times, percent) in [(1.03, 8), (0.97, -7), (1.2, 20), (0.8, -20)] {
+            m.quotes.iter_mut().for_each(|q| q.real = q.average * times);
+            assert_eq!(m.cards(), percent, "with the market at {times}");
+        }
+        // The ones nobody mines do not count.
+        let mut m = Market::default();
+        m.quotes[1].real *= 1.5;
+        assert_eq!(m.cards(), 0);
     }
 
     #[test]

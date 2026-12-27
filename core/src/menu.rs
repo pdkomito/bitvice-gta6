@@ -2,7 +2,7 @@
 
 use crate::economy::*;
 use crate::lang::{capital, lang, n, place, plural, t};
-use crate::market::{COINS, LIST};
+use crate::market::{mined, COINS, LIST};
 use crate::power::grid;
 use crate::tf;
 
@@ -29,6 +29,8 @@ pub enum Screen {
     ShopRepair,
     Rig(usize),
     Slot(usize, usize),
+    /// The coins this rig can mine.
+    Mine(usize),
     /// The phone app: the home page and the ones inside.
     Phone,
     /// Every coin, one of them, and how much of it to buy or sell. The number is the one in `LIST`.
@@ -39,6 +41,7 @@ pub enum Screen {
     PhoneRigs,
     /// A rig, from anywhere on the map: this is where one left in a home the game has closed is picked up.
     PhoneRig(usize),
+    PhoneMine(usize),
     /// The name of a rig, typed letter by letter.
     PhoneName(usize),
     PhonePower,
@@ -46,7 +49,7 @@ pub enum Screen {
 
 impl Screen {
     pub fn on_phone(self) -> bool {
-        matches!(self, Screen::Phone | Screen::PhoneCoins | Screen::PhoneCoin(_) | Screen::PhoneBuy(_) | Screen::PhoneSell(_) | Screen::PhoneRigs | Screen::PhoneRig(_) | Screen::PhoneName(_) | Screen::PhonePower)
+        matches!(self, Screen::Phone | Screen::PhoneCoins | Screen::PhoneCoin(_) | Screen::PhoneBuy(_) | Screen::PhoneSell(_) | Screen::PhoneRigs | Screen::PhoneRig(_) | Screen::PhoneMine(_) | Screen::PhoneName(_) | Screen::PhonePower)
     }
 }
 
@@ -122,6 +125,8 @@ pub enum Action {
     ResetBreaker(usize),
     Fill(usize),
     Cool(usize),
+    /// The rig, and the coin it will mine.
+    Mine(usize, u8),
     PayBill,
     Move(usize),
     Place(usize),
@@ -289,6 +294,28 @@ pub fn amount(coin: usize, parts: u64) -> String {
     format!("{number} {}", LIST[coin].ticker)
 }
 
+/// The card prices of the day, when they are not the usual ones: "Market: +12%".
+fn market_note(e: &State) -> Option<String> {
+    Some(e.market.cards()).filter(|p| *p != 0).map(|p| tf!("Market: {change}", change = format!("{p:+}%")))
+}
+
+/// The coins a rig can mine, with what each would make in a day.
+fn coins_to_mine(e: &State, i: usize) -> Vec<Row> {
+    let Some(s) = e.rigs.get(i) else { return Vec::new() };
+    let mh = if e.status(i) == Status::Mining { s.mh() } else { s.mh_full() };
+    mined().map(|c| {
+        // Without a working card everything would be zero: then it is what each 100 MH/s would make.
+        let value = if mh > 0.0 { dollars(e.income_per_day(c, mh) as i64) } else { format!("{} · 100 MH/s", dollars(e.income_per_day(c, 100.0) as i64)) };
+        let what = if s.coin as usize == c { t("Chosen") } else { t("Changing coins loses the block in progress") };
+        Row { footer: format!("{} · {what}", difficulty(e, c)), ..row(LIST[c].name, value, true, Action::Mine(i, c as u8)) }
+    }).collect()
+}
+
+/// How hard the coin is to mine today, compared with an ordinary day.
+pub fn difficulty(e: &State, coin: usize) -> String {
+    tf!("Difficulty: {percent}", percent = percent(e.market.quotes[coin].difficulty))
+}
+
 pub fn percent(v: f64) -> String {
     format!("{:.0}%", v * 100.0)
 }
@@ -394,7 +421,7 @@ impl Menu {
         match self.screen() {
             None => Vec::new(),
             Some(Screen::Shop(_)) if self.tab() == 0 => vec![
-                Row { photo: Photo::Card(2, true), about: t("They mine bitcoin inside a rig."), ..row(t("Graphics cards"), "", true, Action::Open(Screen::ShopCards)) },
+                Row { photo: Photo::Card(2, true), about: t("They mine coins inside a rig."), ..row(t("Graphics cards"), "", true, Action::Open(Screen::ShopCards)) },
                 Row { photo: Photo::Rig, about: t("Holds 6 cards. Place it at home or in a garage."), ..row(t("Mining rigs"), "", true, Action::Open(Screen::ShopRigs)) },
             ],
             Some(Screen::Shop(n)) if self.tab() == 2 => repair_rows(e, n),
@@ -409,7 +436,8 @@ impl Menu {
                         0 => (Badge::Nil, t("Not owned").into()),
                         n => (Badge::Has(n), tf!("Owned: {n}", n = n)),
                     };
-                    Row { photo: Photo::Card(i as u8, true), badge, footer, price: Some(m.price), about: t(m.about), ..row(m.name, dollars(m.price), true, Action::BuyCard(i as u8)) }
+                    let (price, footer) = (e.card_price(i as u8), [Some(footer), market_note(e)].into_iter().flatten().collect::<Vec<_>>().join(" · "));
+                    Row { photo: Photo::Card(i as u8, true), badge, footer, price: Some(price), about: t(m.about), ..row(m.name, dollars(price), true, Action::BuyCard(i as u8)) }
                 })
                 .collect(),
             Some(Screen::ShopRigs) => RIG_PRICES.iter().enumerate()
@@ -424,18 +452,25 @@ impl Menu {
                 })
                 .collect(),
             Some(Screen::ShopSell) if e.stored.is_empty() => vec![row(t("No stored cards"), "", false, Action::Nothing)],
-            Some(Screen::ShopSell) => e.stored.iter().enumerate().map(|(i, p)| tile(p, dollars(p.resale()), Action::SellCard(i))).collect(),
+            Some(Screen::ShopSell) => e.stored.iter().enumerate()
+                .map(|(i, p)| {
+                    let l = tile(p, dollars(e.resale(p)), Action::SellCard(i));
+                    Row { footer: [Some(l.footer), market_note(e)].into_iter().flatten().collect::<Vec<_>>().join(" · "), ..l }
+                })
+                .collect(),
             Some(Screen::ShopRepair) => {
                 let v: Vec<Row> = e.stored.iter().enumerate().filter(|(_, p)| p.state < 1.0)
                     .map(|(i, p)| {
-                        let l = tile(p, dollars(p.repair()), Action::Repair(i));
+                        let l = tile(p, dollars(e.repair_price(p)), Action::Repair(i));
                         let about = if p.burned() { t("Comes back like new after a day at the shop.") } else { t("Comes back like new. Pay now, collect here.") };
-                        Row { footer: format!("{} · {}", l.footer, tf!("Takes {hours} h at the shop", hours = p.repair_hours())), price: Some(p.repair()), about, ..l }
+                        Row { footer: format!("{} · {}", l.footer, tf!("Takes {hours} h at the shop", hours = p.repair_hours())), price: Some(e.repair_price(p)), about, ..l }
                     })
                     .collect();
                 if v.is_empty() { vec![row(t("No faulty cards"), "", false, Action::Nothing)] } else { v }
             }
             Some(Screen::Rig(i)) => self.rig_rows(e, i),
+            Some(Screen::Mine(i)) => coins_to_mine(e, i),
+            Some(Screen::PhoneMine(i)) => coins_to_mine(e, i).into_iter().chain([row(t("Back"), "", true, Action::Back)]).collect(),
             Some(Screen::Slot(i, v)) => match e.rigs.get(i).and_then(|s| s.slots[v]) {
                 Some(p) => {
                     let about = if p.burned() {
@@ -509,6 +544,7 @@ impl Menu {
                 Some(s) if s.spot.is_some() => vec![
                     // The breaker is on the wall of the house: it cannot be reset from afar.
                     if e.status(i) == Status::Breaker { row(t("Reset it at the rig"), "", false, Action::ResetBreaker(i)) } else { row(if s.on { t("Turn off") } else { t("Turn on") }, "", true, Action::Toggle(i)) },
+                    row(tf!("Mine: {coin}", coin = LIST[s.coin as usize].name), "", true, Action::Open(Screen::PhoneMine(i))),
                     row(t("Rename"), "", true, Action::Open(Screen::PhoneName(i))),
                     row(t("Box up"), "", true, Action::PackUp(i)),
                 ],
@@ -548,6 +584,7 @@ impl Menu {
         l.push(row(t("Fill slots"), if good == 0 { t("No stored cards").into() } else { plural("{n} stored|{n} stored", good) }, free > 0, Action::Fill(i)));
         let bad = s.slots.iter().flatten().filter(|p| p.bad()).count();
         l.push(row(t("Take out for repair"), if bad == 0 { t("None").into() } else { cards(bad) }, bad > 0, Action::RemoveBad(i)));
+        l.push(row(t("Coin to mine"), LIST[s.coin as usize].name, true, Action::Open(Screen::Mine(i))));
         l.push(match COOLING_PRICES.get(s.cooling as usize - 1) {
             Some(p) => row(tf!("Upgrade cooling to {level}", level = s.cooling + 1), dollars(*p), true, Action::Cool(i)),
             None => row(t("Cooling"), t("Max"), false, Action::Nothing),
@@ -566,6 +603,7 @@ impl Menu {
             },
             t("Puts the best stored cards in the free slots."),
             t("Takes out worn and burned cards for the shop."),
+            t("Each coin pays a different amount every day."),
             t("Holds the heat. Too hot, it mines less and burns cards."),
             t("Three days without paying and the power is cut."),
             t("Choose another place for the rig."),
@@ -599,6 +637,10 @@ impl Menu {
             self.draft = e.rigs.get(i).map_or(String::new(), |s| s.name.clone());
             // On the line of the Q, not the one with the numbers.
             top.2 = 10;
+        }
+        // On the coin the rig is on.
+        if let (Screen::Mine(i) | Screen::PhoneMine(i), Some(top)) = (t, self.stack.last_mut()) {
+            top.2 = mined().position(|c| e.rigs.get(i).is_some_and(|s| s.coin as usize == c)).unwrap_or(0);
         }
     }
 
@@ -660,10 +702,9 @@ impl Menu {
             Action::Back => return self.back(),
             Action::Open(t) => self.enter(t, e),
             Action::BuyCard(m) => {
-                let record = &MODELS[m as usize];
                 if e.stored.len() >= MAX_STORED {
                     self.say(t("No room to store more cards"), false);
-                } else if self.charge(record.price, c) {
+                } else if self.charge(e.card_price(m), c) {
                     e.stored.push(Card::new(m));
                     self.say(t("Purchased"), true);
                 }
@@ -677,7 +718,7 @@ impl Menu {
             }
             Action::SellCard(n) => {
                 let p = *e.stored.get(n)?;
-                match c.receive(p.resale()) {
+                match c.receive(e.resale(&p)) {
                     Ok(()) => {
                         e.stored.remove(n);
                         self.say(t("Sold"), true);
@@ -738,7 +779,7 @@ impl Menu {
                 let shop = self.shop()?;
                 if e.repairs.len() >= MAX_REPAIRS {
                     self.say(t("The shop is full. Collect the ready ones"), false);
-                } else if self.charge(p.repair(), c) {
+                } else if self.charge(e.repair_price(&p), c) {
                     e.stored.remove(n);
                     e.repairs.push(RepairJob { model: p.model, shop, minutes: p.repair_hours() * 60 });
                     self.say(tf!("Ready in {hours} h", hours = p.repair_hours()), true);
@@ -782,6 +823,16 @@ impl Menu {
                     e.rigs[i].cooling += 1;
                     self.say(t("Installed"), true);
                     return Some(Request::Rebuild(i));
+                }
+            }
+            Action::Mine(i, coin) => {
+                if i >= e.rigs.len() {
+                    return None;
+                }
+                let new = e.mine(i, coin);
+                self.stack.pop();
+                if new {
+                    self.say(tf!("Will mine {coin}", coin = LIST[coin as usize].name), true);
                 }
             }
             Action::PayBill => {
@@ -1044,7 +1095,7 @@ mod tests {
         m.open(Screen::Phone);
         go(&mut m, &mut e, &mut b, "Rigs");
         go(&mut m, &mut e, &mut b, "Rig 2");
-        assert_eq!(m.rows(&e).iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Turn off", "Rename", "Box up", "Back"]);
+        assert_eq!(m.rows(&e).iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Turn off", "Mine: Bitcoin", "Rename", "Box up", "Back"]);
         go(&mut m, &mut e, &mut b, "Turn off");
         assert_eq!((m.screen(), e.status(1)), (Some(Screen::PhoneRig(1)), Status::Off));
         assert_eq!(go(&mut m, &mut e, &mut b, "Box up"), Some(Request::Rebuild(1)));
@@ -1060,6 +1111,62 @@ mod tests {
         assert_eq!(go(&mut m, &mut e, &mut b, "Place here"), Some(Request::Place(0)));
         go(&mut m, &mut e, &mut b, "Back");
         assert_eq!(m.screen(), Some(Screen::PhoneRigs));
+    }
+
+    #[test]
+    fn the_coin_is_chosen_at_the_rig_and_on_the_phone() {
+        let (mut m, mut e, mut b) = (Menu::default(), State { bad_luck: 0.0, ..State::new(3) }, Pocket(0, false));
+        let slots = [Some(Card::new(1)), None, None, None, None, None];
+        e.rigs = vec![Rig { slots, on: true, spot: Some(Spot::default()), ..Default::default() }];
+        e.skip_ahead(100);
+        let block = e.rigs[0].block;
+        assert!(block > 0.0);
+        m.open(Screen::Rig(0));
+        m.press(Button::TabRight, &mut e, &mut b);
+        assert_eq!(m.rows(&e)[3].value, "Bitcoin");
+        go(&mut m, &mut e, &mut b, "Coin to mine");
+        let l = m.rows(&e);
+        assert_eq!(l.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Bitcoin", "Dogecoin", "Litecoin", "Ethereum Classic"]);
+        assert!(l[0].footer.ends_with("· Chosen") && l[1].footer.ends_with("loses the block in progress"), "{}", l[1].footer);
+        assert_eq!(l[2].value, dollars(e.income_per_day(5, e.rigs[0].mh()) as i64));
+        // The one it is already on: back to the controls, with the block as it was.
+        m.press(Button::Accept, &mut e, &mut b);
+        assert_eq!((m.screen(), m.cursor(), m.message.is_none(), e.rigs[0].block), (Some(Screen::Rig(0)), 3, true, block));
+        go(&mut m, &mut e, &mut b, "Coin to mine");
+        go(&mut m, &mut e, &mut b, "Litecoin");
+        assert_eq!((m.screen(), m.message.as_ref().unwrap().text.as_str()), (Some(Screen::Rig(0)), "Will mine Litecoin"));
+        assert_eq!((e.rigs[0].coin, e.rigs[0].block, e.status(0)), (5, 0.0, Status::Mining));
+        // From afar, starting on the one of now; leaving changes nothing.
+        m.open(Screen::PhoneRig(0));
+        go(&mut m, &mut e, &mut b, "Mine: Litecoin");
+        assert_eq!((m.screen(), m.cursor()), (Some(Screen::PhoneMine(0)), 2));
+        go(&mut m, &mut e, &mut b, "Back");
+        assert_eq!((m.screen(), e.rigs[0].coin), (Some(Screen::PhoneRig(0)), 5));
+        go(&mut m, &mut e, &mut b, "Mine: Litecoin");
+        go(&mut m, &mut e, &mut b, "Dogecoin");
+        assert_eq!((m.screen(), e.rigs[0].coin), (Some(Screen::PhoneRig(0)), 4));
+        e.skip_ahead(DAY_MINUTES);
+        assert!(e.coins[4] > 0 && e.coins[0] == 0 && e.coins[5] == 0);
+        // Without a card, what each 100 MH/s would make.
+        e.rigs[0].slots = [None; SLOTS];
+        go(&mut m, &mut e, &mut b, "Mine: Dogecoin");
+        assert!(m.rows(&e)[0].value.ends_with(" · 100 MH/s") && !m.rows(&e)[0].value.starts_with("$0 "));
+    }
+
+    #[test]
+    fn the_shop_charges_and_pays_the_price_of_the_day() {
+        let (mut m, mut e, mut b) = (Menu::default(), State::new(3), Pocket(10_000, false));
+        m.open(Screen::ShopCards);
+        assert_eq!((m.rows(&e)[0].value.as_str(), m.rows(&e)[0].footer.as_str()), ("$600", "Not owned"));
+        e.market.quotes.iter_mut().for_each(|q| q.real = q.average * 1.2);
+        assert_eq!((m.rows(&e)[0].value.as_str(), m.rows(&e)[0].footer.as_str()), ("$720", "Not owned · Market: +20%"));
+        go(&mut m, &mut e, &mut b, "Gecko 4G");
+        assert_eq!((b.0, m.rows(&e)[0].footer.as_str()), (9_280, "Owned: 1 · Market: +20%"));
+        e.market.quotes.iter_mut().for_each(|q| q.real = q.average * 0.8);
+        m.open(Screen::ShopSell);
+        assert_eq!((m.rows(&e)[0].value.as_str(), m.rows(&e)[0].footer.as_str()), ("$240", "Condition: 100% · Market: -20%"));
+        go(&mut m, &mut e, &mut b, "Gecko 4G");
+        assert_eq!((b.0, e.stored.len()), (9_520, 0));
     }
 
     #[test]
@@ -1308,7 +1415,7 @@ mod tests {
         e.overdue_bill = 500;
         e.rigs.push(Rig::default());
         use Action::*;
-        for a in [BuyCard(0), BuyRig, SellCard(0), Repair(0), Fill(0), Toggle(0), ResetBreaker(0), RemoveCard(0, 0), InstallCard(0, 0, 0), Cool(0), PayBill, BuyCoin(1, 500), SellCoin(0, 100)] {
+        for a in [BuyCard(0), BuyRig, SellCard(0), Repair(0), Fill(0), Toggle(0), ResetBreaker(0), RemoveCard(0, 0), InstallCard(0, 0, 0), Cool(0), PayBill, BuyCoin(1, 500), SellCoin(0, 100), Mine(0, 5)] {
             m.open(Screen::Shop(0));
             m.run_action(a, &mut e, &mut b);
             let r = m.message.as_ref().unwrap();

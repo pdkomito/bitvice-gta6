@@ -2,8 +2,8 @@
 
 use crate::prompts::{distance, Target, Prompts, Wanted};
 use crate::pocket::{Opened, Pocket};
-use crate::phone::{HomeIcon, Lowering, Locks};
-use crate::controls::{ARROWS, PHONE, DISABLE};
+use crate::phone::{HomeIcon, Lowering, Locks, Reopening};
+use crate::controls::{ARROWS, DISABLE, LETTERS, PHONE};
 use crate::typing::Typing;
 use crate::icons::Icons;
 use crate::shops::Shops;
@@ -11,7 +11,7 @@ use crate::places::Interior;
 use crate::map::Map;
 use crate::props::{card_props, until, of_rig, of_button, Props, CARDS, SERVER};
 use crate::bridge::{mm3_64, Id, Image, Bridge, Save, DELIVERY, V3};
-use crate::keys::{Key, Keys, COUNT};
+use crate::keys::{menu_actions, Key, Keys, COUNT};
 use crate::language::Language;
 use crate::screen::{Scene, Display};
 use crate::web::Web;
@@ -20,9 +20,9 @@ use bitvice_core::districts::district;
 use bitvice_core::economy::{Event, State, Spot, Status, MODELS};
 use bitvice_core::figures::app_icon;
 use bitvice_core::lang::{self, n, place, plural, t};
-use bitvice_core::market::BTC;
+use bitvice_core::market::{mined, BTC, LIST};
 use bitvice_core::storage;
-use bitvice_core::menu::{Button, SHOPS, Menu, Request, Balances, Screen, dollars};
+use bitvice_core::menu::{amount, Button, SHOPS, Menu, Request, Balances, Screen, dollars};
 use bitvice_core::painting::{Hints, Viewport};
 use bitvice_core::tf;
 use std::f32::consts::TAU;
@@ -47,6 +47,8 @@ const SYMBOL: f64 = 0.5;
 const NO_SYMBOL: f64 = 1.5;
 /// The player walked away from the open screen.
 const RELEASED: f32 = 4.0;
+/// Seconds the keys still belong to a full screen after the player lets go: the game acts on the release too.
+const LET_GO: f64 = 0.2;
 /// How far from the player the rig goes while the place is being chosen, and the distance that cancels the choice.
 const REACH: f32 = 6.0;
 const CANCEL: f32 = 7.0;
@@ -105,6 +107,7 @@ pub struct Mod {
     /// The symbol on the glass: when the app opened and when the symbol appeared.
     splash: Option<(f64, Option<f64>)>,
     locks: Locks,
+    reopening: Reopening,
     /// The app's icon on the phone's home screen.
     home: HomeIcon,
     glass: Glass,
@@ -117,6 +120,10 @@ pub struct Mod {
     repaint: bool,
     /// After closing, the game still does not receive the buttons the player is letting go of.
     is_releasing: bool,
+    /// The screen that is open, or the last one that was, covers the game instead of being on the phone; and until when
+    /// the keys stay with it after the player lets go.
+    is_full: bool,
+    let_go_at: f64,
     screen_size: (f32, f32),
     // When the next time is for each thing that does not have to happen every frame.
     ui_due: f64,
@@ -135,6 +142,11 @@ pub struct Mod {
     pub bad_luck: f64,
     /// The real prices of the coins.
     pub web: Web,
+}
+
+/// "BTC 92%, DOGE 110%": how hard each coin is today, for the log.
+fn difficulties(e: &State) -> String {
+    mined().map(|c| format!("{} {:.0}%", LIST[c].ticker, e.market.quotes[c].difficulty * 100.0)).collect::<Vec<_>>().join(", ")
 }
 
 impl Mod {
@@ -171,6 +183,7 @@ impl Mod {
             phone: false,
             splash: None,
             locks: Locks::default(),
+            reopening: Reopening::default(),
             home: HomeIcon::default(),
             glass: Glass::default(),
             lowering: None,
@@ -180,6 +193,8 @@ impl Mod {
             hints,
             repaint: false,
             is_releasing: false,
+            is_full: false,
+            let_go_at: 0.0,
             screen_size: (1920.0, 1080.0),
             ui_due: 0.0,
             clock_due: 0.0,
@@ -430,6 +445,8 @@ impl Mod {
             Some(true) => match storage::read_from(&data) {
                 Some(e) => {
                     self.p.log_line(&format!("save {generation}: {} rigs, {} stored cards, {} satoshis, {} coins", e.rigs.len(), e.stored.len(), e.coins[BTC], e.coins.iter().filter(|c| **c > 0).count()));
+                    let on: Vec<&str> = e.rigs.iter().map(|s| LIST[s.coin as usize].ticker).collect();
+                    self.p.log_line(&format!("rigs on [{}]; difficulty: {}; cards {:+}%", on.join(", "), difficulties(&e), e.market.cards()));
                     self.saved = String::from_utf8_lossy(&data).into_owned();
                     Some(e)
                 }
@@ -536,11 +553,12 @@ impl Mod {
             let days = plural("{n} day|{n} days", *days as usize);
             self.p.notify(t("Power bill"), &tf!("{value} to pay. Power cut in {days}.", value = dollars(*value), days = days), icon);
         }
-        let mined: u64 = events.iter().map(|a| if let Event::Block { sat, .. } = a { *sat } else { 0 }).sum();
-        if mined > 0 {
-            if self.p.first_time(4) {
-                self.p.log_line(&format!("first block: {mined} satoshis"));
-            }
+        if events.contains(&Event::Difficulty) {
+            self.p.log_line(&format!("difficulty of the day: {}; cards {:+}%", difficulties(e), e.market.cards()));
+        }
+        if let Some(Event::Block { rig, coin, parts }) = events.iter().find(|a| matches!(a, Event::Block { .. })) {
+            // The first of each coin.
+            self.p.log_once(0x420 + *coin as u64, &format!("first block of {}: {} from rig {}", LIST[*coin as usize].name, amount(*coin as usize, *parts), rig + 1));
             if let (Some(a), false) = (self.app, self.on_phone()) {
                 self.p.app_dot(a, true);
             }
@@ -563,6 +581,7 @@ impl Mod {
         self.repaint = true;
         self.balance_due = 0.0;
         self.is_releasing = false;
+        self.is_full = !self.on_phone();
         self.prompts.remove_all(&self.p);
         if let Some(t) = self.p.resolution() {
             self.screen_size = t;
@@ -691,7 +710,10 @@ impl Mod {
             }
         }
         let Some(a) = self.app else { return };
-        if !self.p.phone_open() {
+        let is_open = self.p.phone_open();
+        let is_free = self.lowering.is_none() && self.moving.is_none();
+        self.reopening.tend(&self.p, &mut self.keys, self.now, who, is_open, is_free);
+        if !is_open {
             if self.on_phone() {
                 // Close to a Back press, it means its lock did not hold the phone.
                 let (n, at) = self.back_presses;
@@ -815,22 +837,35 @@ impl Mod {
             return;
         }
         let on_phone = self.on_phone();
+        let is_writing = matches!(self.menu.screen(), Some(Screen::PhoneName(_)));
         for a in DISABLE {
-            if !(on_phone && a == PHONE) {
+            // On the phone, its own button still works, except where it may be a letter of the name.
+            if !on_phone || is_writing || a != PHONE {
                 self.p.disable_control(a);
             }
+        }
+        if is_writing {
+            LETTERS.iter().for_each(|a| self.p.disable_control(*a));
         }
         if on_phone {
             ARROWS.iter().for_each(|a| self.p.disable_control(*a));
         }
-        let is_writing = matches!(self.menu.screen(), Some(Screen::PhoneName(_)));
+        if self.is_full {
+            // Under the menu the game goes on listening: the E of the next tab also opened the shop's own shelf, and the
+            // Left Ctrl of Back made the player crouch.
+            self.p.block_prompts();
+            menu_actions().for_each(|a| self.p.only_for(a));
+        }
         if is_writing && self.keys.typing.is_none() {
             self.typing = Typing::default();
         }
         self.keys.typing = is_writing.then_some(self.typing.is_typing);
         let presses = self.keys.update(&self.p, self.now);
         if self.is_releasing {
-            self.is_releasing = self.keys.any_down();
+            if self.keys.any_down() {
+                self.let_go_at = self.now + if self.is_full { LET_GO } else { 0.0 };
+            }
+            self.is_releasing = self.now < self.let_go_at;
             return;
         }
         let hints = self.keys.hints();
@@ -893,9 +928,16 @@ impl Mod {
             if e.rigs.len() > before.rigs.len() {
                 self.bought = Some(e.rigs.len());
             }
+            for (i, s) in e.rigs.iter().enumerate().filter(|(i, s)| before.rigs.get(*i).is_some_and(|b| b.coin != s.coin)) {
+                self.p.log_line(&format!("rig {} now mines {}: {} a day for each 100 MH/s", i + 1, LIST[s.coin as usize].name, dollars(e.income_per_day(s.coin as usize, 100.0) as i64)));
+            }
         }
         match request {
-            Some(Request::Close) => self.close(),
+            Some(Request::Close) => {
+                // Back already left the last screen, and close() no longer sees that there was one.
+                self.is_releasing = self.is_full;
+                self.close();
+            }
             Some(Request::Place(_) | Request::Move(_)) if self.house_of(interior).is_none() => self.menu.say(t(HOME_ONLY), false),
             Some(Request::Place(i) | Request::Move(i)) if self.p.phone_open() => {
                 self.close();

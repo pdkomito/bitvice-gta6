@@ -2,7 +2,7 @@
 
 use crate::districts::district;
 use crate::lang::{n, place, t};
-use crate::market::{Market, BTC, COINS};
+use crate::market::{mined, Market, BTC, COINS, LIST};
 use crate::power::{grid, Grid, AVERAGE};
 use crate::tf;
 
@@ -13,10 +13,8 @@ pub const MAX_REPAIRS: usize = 24;
 pub const DAY_MINUTES: i64 = 1440;
 /// One bitcoin is a hundred million satoshis. Every coin is counted in parts this small, so that no cent gets lost.
 pub const SAT: u64 = 100_000_000;
-/// Each closed block goes into the BitVice wallet.
-pub const BLOCK: f64 = 250_000.0;
-/// What 1 MH/s mines in one game day, at the average price of the week. As in real life, the coins get harder to mine
-/// when they are worth more: a card pays for itself in the same time at any price of bitcoin.
+/// What 1 MH/s mines in one ordinary game day, at the average price of the week, whatever the coin. As in real life,
+/// the coins get harder to mine when they are worth more: a card pays for itself in the same time at any price.
 const DOLLARS_PER_MH_DAY: f64 = 12.0;
 /// What it costs to keep 1 kW on for a whole day in a district with average power.
 const DOLLARS_PER_KW_DAY: f64 = 480.0;
@@ -81,17 +79,9 @@ impl Card {
     pub fn bad(&self) -> bool {
         self.state < 0.5
     }
-    /// What the shop charges to make it like new.
-    pub fn repair(&self) -> i64 {
-        let part = if self.burned() { 0.55 } else { 0.4 * (1.0 - self.state as f64) };
-        (self.record().price as f64 * part).ceil() as i64
-    }
     /// How many game hours it stays at the shop.
     pub fn repair_hours(&self) -> i64 {
         if self.burned() { 24 } else { 2 + (6.0 * (1.0 - self.state)).ceil() as i64 }
-    }
-    pub fn resale(&self) -> i64 {
-        (self.record().price as f64 * 0.5 * (0.2 + 0.8 * self.state as f64)).floor() as i64
     }
 }
 
@@ -111,7 +101,8 @@ pub struct Rig {
     /// 1 to 3.
     pub cooling: u8,
     pub temperature: f32,
-    /// Satoshis of the block being mined.
+    /// The coin it mines, as a number in `LIST`, and the parts of it in the block being mined.
+    pub coin: u8,
     pub block: f64,
     /// Where it is on the map; without a spot, it is boxed.
     pub spot: Option<Spot>,
@@ -149,7 +140,7 @@ pub fn name_letter(c: char) -> bool {
 
 impl Default for Rig {
     fn default() -> Self {
-        Rig { slots: [None; SLOTS], on: false, cooling: 1, temperature: AMBIENT, block: 0.0, spot: None, name: String::new(), property: 0, tripped: false }
+        Rig { slots: [None; SLOTS], on: false, cooling: 1, temperature: AMBIENT, coin: BTC as u8, block: 0.0, spot: None, name: String::new(), property: 0, tripped: false }
     }
 }
 
@@ -169,7 +160,7 @@ impl Rig {
     }
     /// What the working cards use, which is also the heat they make.
     pub fn watts(&self) -> f64 {
-        self.slots.iter().flatten().filter(|p| !p.burned()).map(|p| p.record().watts).sum()
+        self.slots.iter().flatten().filter(|p| !p.burned()).map(|p| p.record().watts).fold(0.0, |a, w| a + w)
     }
     /// What it draws from the outlet: too hot, up to a quarter more.
     pub fn consumption(&self) -> f64 {
@@ -195,7 +186,7 @@ impl Rig {
         self.consumption() / 1000.0 * DOLLARS_PER_KW_DAY * self.grid().price
     }
     pub fn progress(&self) -> f64 {
-        (self.block / BLOCK).clamp(0.0, 1.0)
+        (self.block / LIST[self.coin as usize].block as f64).clamp(0.0, 1.0)
     }
 }
 
@@ -251,7 +242,10 @@ impl Status {
 /// What happened while time went by, to be shown as a notification.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Event {
-    Block { rig: usize, sat: u64 },
+    /// Each closed block goes into the BitVice wallet.
+    Block { rig: usize, coin: u8, parts: u64 },
+    /// A new day: the coins got easier or harder to mine.
+    Difficulty,
     CardBurned { rig: usize, model: u8 },
     BillClosed { value: i64, days: u8 },
     PowerCut,
@@ -268,7 +262,7 @@ pub struct State {
     /// What the player has of each coin, and what was paid for it. What was mined cost nothing.
     pub coins: [u64; COINS],
     pub paid: [f64; COINS],
-    /// Everything ever mined and everything ever received from sales.
+    /// All the bitcoin ever mined and everything ever received from sales.
     pub sat_total: u64,
     pub sold: i64,
     pub open_bill: f64,
@@ -279,6 +273,8 @@ pub struct State {
     pub market: Market,
     /// Minutes since the last whole hour.
     pub hour_minutes: i64,
+    /// Whole hours since the difficulty last changed.
+    pub day_hours: u8,
     pub rng: u64,
     /// The districts without power right now, and the cards left at the shops.
     pub outages: Vec<Outage>,
@@ -311,6 +307,7 @@ impl State {
             bill_minutes: 0,
             market: Market::default(),
             hour_minutes: 0,
+            day_hours: 0,
             rng: seed | 1,
             outages: Vec::new(),
             repairs: Vec::new(),
@@ -320,7 +317,13 @@ impl State {
         for _ in 0..7 * 24 {
             e.market_step();
         }
+        e.draw_difficulty();
         e
+    }
+
+    /// Where the difficulty of each coin would be after a week, so that they do not all start alike.
+    pub fn draw_difficulty(&mut self) {
+        (0..7).for_each(|_| self.difficulty_step());
     }
 
     /// What the rig is called.
@@ -345,6 +348,11 @@ impl State {
     fn market_step(&mut self) {
         let rng = &mut self.rng;
         self.market.hour(|| draw(rng));
+    }
+
+    fn difficulty_step(&mut self) {
+        let rng = &mut self.rng;
+        self.market.day(|| draw(rng));
     }
 
     pub fn no_power(&self) -> bool {
@@ -378,7 +386,7 @@ impl State {
     }
     /// What everything switched on in the property draws, with the breaker up or not.
     pub fn wattage(&self, i: usize) -> f64 {
-        self.of_property(i).into_iter().map(|j| &self.rigs[j]).filter(|s| s.on && s.spot.is_some()).map(Rig::consumption).sum()
+        self.of_property(i).into_iter().map(|j| &self.rigs[j]).filter(|s| s.on && s.spot.is_some()).map(Rig::consumption).fold(0.0, |a, w| a + w)
     }
     /// How much the property can take. On the border of two districts the first rig's counts.
     pub fn limit(&self, i: usize) -> f64 {
@@ -482,9 +490,10 @@ impl State {
                 events.push(Event::Breaker { rig: i });
             }
         }
-        let per_mh = self.sats_per_mh_day();
         for i in 0..self.rigs.len() {
             let mines = self.status(i) == Status::Mining;
+            let coin = self.rigs[i].coin as usize;
+            let per_mh = self.parts_per_mh_day(coin);
             let e = &mut self.rigs[i];
             let target = if mines { e.target_temperature() } else { AMBIENT };
             e.temperature += (target - e.temperature) * (1.0 - (-(minutes as f32) / 20.0).exp());
@@ -503,13 +512,16 @@ impl State {
                     }
                 }
             }
-            if e.block >= BLOCK {
-                let blocks = (e.block / BLOCK).floor();
-                e.block -= blocks * BLOCK;
-                let sat = (blocks * BLOCK) as u64;
-                self.coins[BTC] = self.coins[BTC].saturating_add(sat);
-                self.sat_total += sat;
-                events.push(Event::Block { rig: i, sat });
+            let size = LIST[coin].block as f64;
+            if e.block >= size {
+                let blocks = (e.block / size).floor();
+                e.block -= blocks * size;
+                let parts = (blocks * size) as u64;
+                self.coins[coin] = self.coins[coin].saturating_add(parts);
+                if coin == BTC {
+                    self.sat_total += parts;
+                }
+                events.push(Event::Block { rig: i, coin: coin as u8, parts });
             }
         }
         self.hour_minutes += minutes;
@@ -517,6 +529,12 @@ impl State {
             self.hour_minutes -= 60;
             self.market_step();
             self.trouble_step(events);
+            self.day_hours += 1;
+            if self.day_hours >= 24 {
+                self.day_hours = 0;
+                self.difficulty_step();
+                events.push(Event::Difficulty);
+            }
         }
         self.bill_minutes += minutes;
         while self.bill_minutes >= DAY_MINUTES {
@@ -638,22 +656,54 @@ impl State {
         (0..COINS).rev().max_by(|a, b| self.in_dollars(*a, self.coins[*a]).total_cmp(&self.in_dollars(*b, self.coins[*b]))).unwrap_or(BTC)
     }
 
-    /// How many satoshis 1 MH/s mines in a day.
-    fn sats_per_mh_day(&self) -> f64 {
-        DOLLARS_PER_MH_DAY / self.market.quotes[BTC].average * SAT as f64
+    /// How many parts of the coin 1 MH/s mines in a day.
+    fn parts_per_mh_day(&self, coin: usize) -> f64 {
+        let q = &self.market.quotes[coin];
+        DOLLARS_PER_MH_DAY / (q.average * q.difficulty) * SAT as f64
     }
 
-    pub fn mh(&self) -> f64 {
-        (0..self.rigs.len()).filter(|&i| self.status(i) == Status::Mining).map(|i| self.rigs[i].mh()).sum()
+    /// The rig starts to mine this coin. Changing loses the block it was in; choosing the same one changes nothing.
+    pub fn mine(&mut self, i: usize, coin: u8) -> bool {
+        let new = self.rigs[i].coin != coin;
+        if new {
+            (self.rigs[i].coin, self.rigs[i].block) = (coin, 0.0);
+        }
+        new
+    }
+
+    /// The coin that pays the most to whoever mines it now.
+    pub fn best_coin(&self) -> usize {
+        mined().max_by(|a, b| self.income_per_day(*a, 1.0).total_cmp(&self.income_per_day(*b, 1.0))).unwrap_or(BTC)
+    }
+
+    /// What the shop asks for a new card today.
+    pub fn card_price(&self, model: u8) -> i64 {
+        MODELS[model as usize].price * (100 + self.market.cards()) / 100
+    }
+
+    /// What the shop charges to make the card like new.
+    pub fn repair_price(&self, card: &Card) -> i64 {
+        let price = self.card_price(card.model);
+        if card.burned() { (price * 55 + 99) / 100 } else { (price as f64 * 0.4 * (1.0 - card.state as f64)).ceil() as i64 }
+    }
+
+    /// What the shop pays for the card.
+    pub fn resale(&self, card: &Card) -> i64 {
+        (self.card_price(card.model) as f64 * 0.5 * (0.2 + 0.8 * card.state as f64)).floor() as i64
     }
 
     pub fn power_per_day(&self) -> f64 {
         (0..self.rigs.len()).filter(|&i| self.status(i) == Status::Mining).map(|i| self.rigs[i].power_per_day()).sum()
     }
 
-    /// Gross income in dollars per day for this hash rate, at the current price.
-    pub fn income_per_day(&self, mh: f64) -> f64 {
-        mh * self.sats_per_mh_day() / SAT as f64 * self.price(BTC)
+    /// Gross income in dollars per day for this hash rate on this coin, at the current price.
+    pub fn income_per_day(&self, coin: usize, mh: f64) -> f64 {
+        mh * self.parts_per_mh_day(coin) / SAT as f64 * self.price(coin)
+    }
+
+    /// The same for all the rigs at work, each on its coin.
+    pub fn income(&self) -> f64 {
+        (0..self.rigs.len()).filter(|&i| self.status(i) == Status::Mining).map(|i| self.income_per_day(self.rigs[i].coin as usize, self.rigs[i].mh())).sum()
     }
 }
 
@@ -668,6 +718,7 @@ mod tests {
 
     fn with_rig(cards: &[u8]) -> State {
         let mut e = State { bad_luck: 0.0, ..State::new(7) };
+        e.market.quotes.iter_mut().for_each(|q| q.difficulty = 1.0);
         let mut s = Rig { on: true, spot: Some(MEDIUM), ..Default::default() };
         for (i, &m) in cards.iter().enumerate() {
             s.slots[i] = Some(Card::new(m));
@@ -719,6 +770,8 @@ mod tests {
         e.rigs[0].spot = Some(Spot::default());
         e.rigs[0].slots = [None; SLOTS];
         assert_eq!(e.status(0), Status::NoCard);
+        // The sum of nothing is a plain zero: the screens would show "-0 W".
+        assert_eq!((format!("{:.0}", e.rigs[0].watts()), format!("{:.0}", e.wattage(0))), ("0".into(), "0".into()));
         e.skip_ahead(DAY_MINUTES);
         assert_eq!((e.coins[BTC], e.bill()), (0, 0));
     }
@@ -745,7 +798,7 @@ mod tests {
     #[test]
     fn who_spends_nothing_owes_nothing() {
         let mut e = State::new(3);
-        assert!(e.skip_ahead(DAY_MINUTES * 10).is_empty());
+        assert!(e.skip_ahead(DAY_MINUTES * 10).iter().all(|a| *a == Event::Difficulty));
         assert_eq!(e.days_overdue, 0);
     }
 
@@ -935,29 +988,117 @@ mod tests {
             for i in 0..=100 {
                 let p = Card { model: m, state: i as f32 / 100.0 };
                 let new = Card::new(m);
-                assert!(p.repair() >= 0 && p.resale() > 0 && p.resale() < p.record().price);
-                assert!(new.resale() - p.resale() <= p.repair(), "repairing to resell would turn a profit: {p:?}");
+                for e in [with_cards_at(-20), with_cards_at(0), with_cards_at(20)] {
+                    assert!(e.repair_price(&p) >= 0 && e.resale(&p) > 0 && e.resale(&p) < e.card_price(m));
+                    assert!(e.resale(&new) - e.resale(&p) <= e.repair_price(&p), "repairing to resell would turn a profit: {p:?}");
+                }
             }
+            // Bought on the cheapest day and sold on the most expensive one.
+            assert!(with_cards_at(20).resale(&Card::new(m)) < with_cards_at(-20).card_price(m));
         }
+    }
+
+    /// A market where graphics cards cost this much more or less.
+    fn with_cards_at(percent: i64) -> State {
+        let mut e = State::new(1);
+        e.market.quotes.iter_mut().for_each(|q| q.real = q.average * [0.8, 1.0, 1.2][(percent.signum() + 1) as usize]);
+        assert_eq!(e.market.cards(), percent);
+        e
+    }
+
+    #[test]
+    fn card_prices_follow_the_market_in_whole_dollars() {
+        assert_eq!([-20, 0, 20].map(|p| with_cards_at(p).card_price(0)), [480, 600, 720]);
+        assert_eq!([-20, 0, 20].map(|p| with_cards_at(p).repair_price(&Card { model: 3, state: 0.0 })), [3_520, 4_400, 5_280]);
+        assert_eq!([-20, 0, 20].map(|p| with_cards_at(p).resale(&Card::new(2))), [1_400, 1_750, 2_100]);
+    }
+
+    #[test]
+    fn each_rig_mines_the_coin_the_player_chose() {
+        for coin in mined() {
+            let mut e = with_rig(&[1]);
+            e.rigs[0].block = 1_000.0;
+            assert!(!e.mine(0, BTC as u8) && e.rigs[0].block == 1_000.0, "the same coin keeps the block");
+            assert_eq!(e.mine(0, coin as u8), coin != BTC);
+            e.rigs[0].block = 0.0;
+            let events = e.skip_ahead(DAY_MINUTES);
+            let parts: u64 = events.iter().map(|a| if let Event::Block { rig: 0, coin: c, parts } = a { assert_eq!(*c as usize, coin); *parts } else { 0 }).sum();
+            assert!(parts > 0 && parts == e.coins[coin] && e.coins.iter().sum::<u64>() == parts, "only this one comes in: {:?}", e.coins);
+            assert_eq!(parts % LIST[coin].block, 0);
+            // 70 MH/s make 840 dollars on an ordinary day, whatever the coin.
+            let worth = (parts as f64 + e.rigs[0].block) / SAT as f64 * e.market.quotes[coin].average;
+            assert!((worth - 840.0).abs() < 2.0, "{}: {worth}", LIST[coin].name);
+            assert_eq!(e.sat_total, if coin == BTC { parts } else { 0 });
+        }
+        // Changing halfway loses what was in the block, and nothing else.
+        let mut e = with_rig(&[1]);
+        e.skip_ahead(100);
+        assert!(e.rigs[0].block > 0.0 && e.mine(0, 4));
+        assert_eq!((e.rigs[0].block, e.rigs[0].progress(), e.rigs[0].on), (0.0, 0.0, true));
+    }
+
+    #[test]
+    fn the_difficulty_changes_once_a_day_and_moves_the_income() {
+        let mut e = with_rig(&[1]);
+        let hard = |e: &State| e.market.quotes.each_ref().map(|q| q.difficulty);
+        let before = hard(&e);
+        assert!(!e.skip_ahead(23 * 60).contains(&Event::Difficulty) && hard(&e) == before);
+        assert!(e.skip_ahead(60).contains(&Event::Difficulty) && hard(&e) != before);
+        // A week asleep is seven days.
+        assert_eq!(e.skip_ahead(7 * DAY_MINUTES).iter().filter(|a| **a == Event::Difficulty).count(), 7);
+        let mut e = at_price(50_000.0);
+        for (difficulty, income) in [(1.0, 360.0), (1.25, 288.0), (0.8, 450.0)] {
+            e.market.quotes[BTC].difficulty = difficulty;
+            assert!((e.income_per_day(BTC, 30.0) - income).abs() < 0.01);
+        }
+        // Four coins that do not start alike, and the best of them.
+        let e = State::new(1);
+        let v: Vec<f64> = mined().map(|c| e.income_per_day(c, 100.0)).collect();
+        assert!(v.windows(2).all(|p| p[0] != p[1]));
+        assert!(v.iter().all(|x| *x <= e.income_per_day(e.best_coin(), 100.0)));
+    }
+
+    /// Whoever looks every day and changes coins earns more than whoever never does, but not another game.
+    #[test]
+    fn choosing_the_best_coin_every_day_is_worth_it_and_not_too_much() {
+        let earned = |choose: bool| {
+            let mut e = with_rig(&[1, 1]);
+            let mut sum = 0.0;
+            for _ in 0..400 {
+                if choose {
+                    e.mine(0, e.best_coin() as u8);
+                }
+                e.skip_ahead(DAY_MINUTES);
+                e.bill_paid();
+                e.rigs[0].slots.iter_mut().flatten().for_each(|p| p.state = 1.0);
+                for c in mined() {
+                    let parts = std::mem::take(&mut e.coins[c]);
+                    sum += e.in_dollars(c, parts);
+                }
+            }
+            sum
+        };
+        let times = earned(true) / earned(false);
+        assert!((1.08..1.35).contains(&times), "{times}");
     }
 
     /// Bitcoin at this price, now and all week.
     fn at_price(price: f64) -> State {
         let mut e = State::new(1);
         let q = &mut e.market.quotes[BTC];
-        (q.real, q.average, q.sway, q.past) = (price, price, 0.0, vec![price; 28]);
+        (q.real, q.average, q.sway, q.past, q.difficulty) = (price, price, 0.0, vec![price; 28], 1.0);
         e
     }
 
     #[test]
     fn a_card_pays_the_same_at_any_price_of_bitcoin() {
         for price in [9_000.0, 49_000.0, 250_000.0] {
-            assert!((at_price(price).income_per_day(30.0) - 360.0).abs() < 0.01, "at {price}");
+            assert!((at_price(price).income_per_day(BTC, 30.0) - 360.0).abs() < 0.01, "at {price}");
         }
         // The average is what counts: today's rise is all profit.
         let mut e = at_price(50_000.0);
         e.market.quotes[BTC].real = 55_000.0;
-        assert!(e.income_per_day(30.0) > 500.0);
+        assert!(e.income_per_day(BTC, 30.0) > 500.0);
     }
 
     #[test]

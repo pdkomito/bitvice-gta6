@@ -274,6 +274,8 @@ pub const WALLET: u32 = 0x96F2_DE61;
 /// What BuckMe has to spend. Read only: adding here puts the bucket out of step with the game's accounts, which then
 /// refuse BuckMe.
 pub const BUCKME: u32 = 0x545A_A73A;
+/// The kind of prompt the game puts on shop shelves and the mod on its rigs.
+const PROMPT: u32 = 0x8646_6347;
 
 impl Bridge {
     /// # Safety
@@ -410,7 +412,7 @@ impl Bridge {
 
     pub fn prompt_new(&self, p: V3, text: &str) -> Option<i32> {
         let c = self.invoke(0x8035_4D9F_D1E3_C19F,
-            a().u32(0x8646_6347).v3(p).id([0, 0]).v3([0.0; 3]).b(false).b(false).i32(0).b(false))?;
+            a().u32(PROMPT).v3(p).id([0, 0]).v3([0.0; 3]).b(false).b(false).i32(0).b(false))?;
         let n = c[0] as i32;
         if n == 0 {
             return None;
@@ -468,13 +470,26 @@ impl Bridge {
 
     // Controls and drawing ---------------------------------------------------------------------------------------------
 
+    /// In this frame the key of this action does nothing else in the game, whatever other actions share it.
+    pub fn only_for(&self, action: u32) {
+        self.invoke(0x11D6_124E_121B_891A, a().i32(0).u32(action));
+    }
+    /// In this frame the interaction prompts, the game's own and the mod's, take no key press.
+    pub fn block_prompts(&self) {
+        self.invoke(0xBB8C_F526_75D3_F118, a().u32(PROMPT));
+    }
     pub fn disable_control(&self, action: u32) {
         self.invoke(0xF863_0943_0166_4992, a().i32(0).u32(action).b(false));
     }
-    /// As if the player pressed the game's Back in the next frame.
+    /// As if the player pressed the button of this action in the next frame.
+    fn press_on_pad(&self, action: u32) {
+        self.invoke(0x045C_4FA1_175D_A798, a().i32(0).u32(action).f(1.0));
+    }
     pub fn back_on_pad(&self) {
-        const BACK: u32 = 0x3085_88E6;
-        self.invoke(0x045C_4FA1_175D_A798, a().i32(0).u32(BACK).f(1.0));
+        self.press_on_pad(0x3085_88E6);
+    }
+    pub fn phone_on_pad(&self) {
+        self.press_on_pad(crate::controls::PHONE);
     }
     pub fn draw_order(&self, order: i32) {
         self.invoke(0xE374_C7EB_3033_87C6, a().i32(order));

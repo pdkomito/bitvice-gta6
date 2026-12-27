@@ -1,7 +1,9 @@
 //! The game's phone while the mod's app is open: the button presses it must not receive, and how to put it away.
 
 use crate::bridge::{HomeScreen, Id, Bridge};
-use crate::keys::{Key, COUNT};
+use crate::controls::PHONE;
+use crate::glass::in_hand;
+use crate::keys::{Key, Keys, COUNT};
 
 /// What the phone's home screen (SCRN_HomeScreen) does with Accept, with Back and with the Reminders key:
 /// LaunchFocusedApp, TEMP_EXIT_SCREEN and LaunchSuggestionsView.
@@ -79,6 +81,52 @@ impl Locks {
     /// How many Back presses VISE took from the phone since the last question.
     pub fn back_presses_held(&self, p: &Bridge) -> Option<u32> {
         self.held[BACK].then(|| p.held_presses(PRESSES[BACK])).flatten()
+    }
+}
+
+/// The game tells that the old home screen is gone 1.4 to 2.9 s after the phone closes. From 1.0.0 to 1.1.0, if the
+/// phone is already open again, VISE takes it for the new screen and forgets the phone: no app opens until it is put
+/// away. This is how long the phone stays closed.
+const LATE_NOTICE: f64 = 3.2;
+/// During the first part of the gesture of putting the phone away, the game itself ignores its button.
+const GESTURE: f64 = 0.5;
+
+/// The phone does not open again before VISE can see it. A press during the wait opens it right after.
+#[derive(Default)]
+pub struct Reopening {
+    was_open: bool,
+    closed_at: Option<f64>,
+    was_down: bool,
+    wanted: bool,
+    /// How many times its button was pressed for the player, and when the next one is.
+    presses: u32,
+    next_at: f64,
+}
+
+impl Reopening {
+    /// Every frame. `is_free`: the mod is not in the middle of putting the phone away itself.
+    pub fn tend(&mut self, p: &Bridge, keys: &mut Keys, now: f64, who: Id, is_open: bool, is_free: bool) {
+        if std::mem::replace(&mut self.was_open, is_open) != is_open {
+            *self = Reopening { was_open: is_open, closed_at: (!is_open).then_some(now), was_down: true, ..Default::default() };
+            if !is_open && is_free {
+                keys.verify(p, now);
+            }
+        }
+        let Some(elapsed) = self.closed_at.map(|t| now - t) else { return };
+        if !is_free {
+            self.closed_at = None;
+        } else if elapsed < LATE_NOTICE {
+            p.disable_control(PHONE);
+            let is_down = keys.phone_down(p, now);
+            self.wanted |= is_down && !self.was_down && elapsed >= GESTURE;
+            (self.was_down, self.next_at) = (is_down, now + 0.1);
+        } else if !self.wanted || self.presses == 3 || in_hand(p, who) {
+            // In hand without the home screen: the player is in one of the game's apps.
+            self.closed_at = None;
+        } else if now >= self.next_at {
+            p.phone_on_pad();
+            (self.presses, self.next_at) = (self.presses + 1, now + 0.5);
+        }
     }
 }
 

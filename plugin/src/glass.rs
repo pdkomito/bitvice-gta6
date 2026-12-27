@@ -57,6 +57,10 @@ struct Opened {
     phone: Option<Id>,
     in_hand_at: f64,
     found: bool,
+    /// The game failed to give a screen: this opening stays at the fixed place, and the next one tries again.
+    gave_up: bool,
+    /// Since when the phone in hand has no screen of the game: one that was just made takes a few frames.
+    screenless_since: Option<f64>,
     /// The last path written to the log.
     drawn: Option<Route>,
     frames: u32,
@@ -65,7 +69,7 @@ struct Opened {
 
 #[derive(Default)]
 pub struct Glass {
-    /// What to try: it changes when the player switches with the key, or if the game does not give the screen.
+    /// What to try: it changes when the player switches with the key.
     preferred: Route,
     opened: Option<Opened>,
     panel: Option<Panel>,
@@ -134,6 +138,8 @@ impl Glass {
             phone: None,
             in_hand_at: now,
             found: false,
+            gave_up: false,
+            screenless_since: None,
             drawn: None,
             frames: 0,
             placed: 0,
@@ -144,7 +150,7 @@ impl Glass {
     pub fn tend(&mut self, p: &Bridge, now: f64, who: Id, pos: V3) {
         let Some(a) = &mut self.opened else { return };
         a.pos = pos;
-        if self.preferred == Route::Screen {
+        if self.preferred == Route::Screen || a.gave_up {
             return;
         }
         if a.model == 0 {
@@ -188,9 +194,8 @@ impl Glass {
 
     fn give_up(&mut self, p: &Bridge, why: &str) {
         p.log_line(&format!("glass: {why}; drawing at a fixed place on the screen"));
-        self.preferred = Route::Screen;
         if let Some(a) = &mut self.opened {
-            a.route = Route::Screen;
+            (a.route, a.gave_up) = (Route::Screen, true);
         }
     }
 
@@ -198,7 +203,7 @@ impl Glass {
     pub fn switch_to(&mut self, p: &Bridge, now: f64) {
         let Some(a) = &mut self.opened else { return };
         self.preferred = if a.route == Route::Glass { Route::Screen } else { Route::Glass };
-        (a.route, a.in_hand_at) = (self.preferred, now);
+        (a.route, a.in_hand_at, a.gave_up, a.screenless_since) = (self.preferred, now, false, None);
         p.log_line(&format!("glass: path switched by the key to {:?}", self.preferred));
     }
 
@@ -237,6 +242,11 @@ impl Glass {
         (k.draws, a.frames) = (k.draws + 1, a.frames + 1);
         let Some(h) = a.phone.filter(|h| k.draws > WARM_UP && k.placed.is_none_or(|(owner, _)| owner != *h)) else { return };
         let game_target = p.object_screen(h);
+        if game_target <= 0 && now - *a.screenless_since.get_or_insert(now) < PATIENCE {
+            // The phone that had the mod's screen is gone, and nobody sees the app yet.
+            k.placed = None;
+            return;
+        }
         if game_target <= 0 || game_target == k.id {
             let why = format!("the mod's screen is {} and the phone's is {game_target}: cannot swap", k.id);
             // If the number is the same, the screen is the phone's: releasing it would blank it.
@@ -244,6 +254,7 @@ impl Glass {
             return self.give_up(p, &why);
         }
         p.attach_screen(h, k.id);
+        a.screenless_since = None;
         (k.placed, k.model, a.drawn) = (Some((h, game_target)), a.model, Some(Route::Glass));
         a.placed += 1;
         p.log_line(&format!("glass: path Glass, screen {} of the mod on the phone in place of {game_target}, {:.2} s after opening, {images} images in the frame", k.id, now - a.opened_at));

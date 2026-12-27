@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.5.1
+
+- **Choose what each rig mines:** Bitcoin, Dogecoin, Litecoin or Ethereum Classic, on the phone or at the rig, with what each would make in a day.
+- **The difficulty of each coin changes every game day**, so the best one to mine changes too. Changing coins loses the block in progress.
+- **Graphics card prices follow the market**, up to 20% up or down: new, used and repairs. Without internet they stay where they were.
+- **Needs VISE 1.0.0 or newer.** Older versions lose track of the phone's home screen, and the app opens only some of the time.
+- Putting the phone away and taking it out again right after no longer leaves the app dead: the phone waits up to three seconds and then opens.
+- If something knocks the phone out of your hand with the app open, the app goes back to the phone instead of staying beside it until you close the game.
+- In a shop, changing tabs with E no longer opens the shop's own shelf underneath, where the next key could buy something.
+- Closing a menu with Left Ctrl no longer makes you crouch.
+- While you type the name of a rig, P and M are only letters: they no longer open the pause menu and the map.
+- A rig without cards no longer shows a load of "-0 W".
+- Your rigs go on mining bitcoin until you change them. A save made by 0.5.1 does not open in older versions.
+
 ## 0.5.0
 
 - **Seven coins to buy and sell:** Bitcoin, Ethereum, Solana, XRP, Dogecoin, Litecoin and Ethereum Classic.

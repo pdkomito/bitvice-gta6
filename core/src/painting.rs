@@ -366,7 +366,13 @@ fn meter(name: &'static str, value: String, fraction: f64) -> Meter {
 const MH_FULL: f64 = 400.0;
 const WATTS_FULL: f64 = 500.0;
 
-fn of_card(e: &State, m: &Card) -> Panel {
+/// What it makes in a day and in which coin: $4,053 · LTC.
+fn income(e: &State, coin: usize, mh: f64) -> String {
+    format!("{} · {}", dollars(e.income_per_day(coin, mh) as i64), market::LIST[coin].ticker)
+}
+
+/// A card and what it makes with this coin: the one of its rig or, at the shop, the one that pays the most today.
+fn of_card(e: &State, m: &Card, coin: usize) -> Panel {
     let f = m.record();
     let mh = f.mh * m.strength();
     let only_it = Rig { slots: std::array::from_fn(|i| (i == 0).then_some(Card::new(m.model))), ..Default::default() };
@@ -377,7 +383,7 @@ fn of_card(e: &State, m: &Card) -> Panel {
             meter(t("CONDITION"), percent(m.state as f64), m.state as f64),
             meter(t("HASH RATE"), format!("{mh:.0} MH/s"), mh / MH_FULL),
             meter(t("POWER DRAW"), format!("{:.0} W", f.watts), f.watts / WATTS_FULL),
-            meter(t("INCOME PER DAY"), dollars(e.income_per_day(mh) as i64), mh / MH_FULL),
+            meter(t("INCOME PER DAY"), income(e, coin, mh), mh / MH_FULL),
             meter(t("POWER COST PER DAY"), dollars(only_it.power_per_day() as i64), f.watts / WATTS_FULL),
         ],
     }
@@ -385,9 +391,10 @@ fn of_card(e: &State, m: &Card) -> Panel {
 
 /// The same card after the repair, compared with today's.
 fn of_repaired_card(e: &State, m: &Card) -> Panel {
-    let (today, mut new) = (of_card(e, m), of_card(e, &Card::new(m.model)));
+    let coin = e.best_coin();
+    let (today, mut new) = (of_card(e, m, coin), of_card(e, &Card::new(m.model), coin));
     let mh = m.record().mh * (1.0 - m.strength());
-    let changes = [percent(1.0 - m.state as f64), format!("{mh:.0}"), String::new(), dollars(e.income_per_day(mh) as i64), String::new()];
+    let changes = [percent(1.0 - m.state as f64), format!("{mh:.0}"), String::new(), dollars(e.income_per_day(coin, mh) as i64), String::new()];
     for ((n, h), changes) in new.meters.iter_mut().zip(today.meters).zip(changes) {
         if n.fraction - h.fraction > 0.005 {
             n.today = Some((h.fraction, changes));
@@ -396,8 +403,11 @@ fn of_repaired_card(e: &State, m: &Card) -> Panel {
     new
 }
 
-fn of_rig(e: &State, i: usize) -> Option<Panel> {
+/// The rig at work, with the coin it is on or the one being chosen.
+fn of_rig(e: &State, i: usize, choosing: Option<u8>) -> Option<Panel> {
     let s = e.rigs.get(i)?;
+    let coin = choosing.unwrap_or(s.coin);
+    let progress = if coin == s.coin { s.progress() } else { 0.0 };
     let status = e.status(i);
     let (mh, watts, power) = if status == Status::Mining { (s.mh(), s.consumption(), s.power_per_day()) } else { (0.0, 0.0, 0.0) };
     // With the breaker down, what matters is what it would have to handle.
@@ -409,10 +419,10 @@ fn of_rig(e: &State, i: usize) -> Option<Panel> {
         meters: vec![
             meter(t("HASH RATE"), format!("{mh:.0} MH/s"), mh / full),
             meter(t("PROPERTY LOAD"), format!("{wattage:.0} / {limit:.0} W"), wattage / limit),
-            meter(t("INCOME PER DAY"), dollars(e.income_per_day(mh) as i64), mh / full),
+            meter(t("INCOME PER DAY"), income(e, coin as usize, mh), mh / full),
             meter(t("POWER COST PER DAY"), dollars(power as i64), watts / (WATTS_FULL * SLOTS as f64)),
             meter(t("TEMPERATURE"), format!("{:.0} °C", s.temperature), (s.temperature as f64 - 20.0) / 85.0),
-            meter(t("NEXT BLOCK"), percent(s.progress()), s.progress()),
+            meter(t("NEXT BLOCK"), percent(progress), progress),
         ],
     })
 }
@@ -426,16 +436,18 @@ fn game_screen(menu: &Menu, e: &State, balances: Balances, hints: &Hints, viewpo
     // What is in the middle of the screen and what the meters are about.
     let (photo, panel) = match (screen, l.action) {
         (Screen::ShopCards, Action::BuyCard(m)) => {
-            let mut p = of_card(e, &Card::new(m));
+            let mut p = of_card(e, &Card::new(m), e.best_coin());
             p.meters.remove(0);
             (l.photo, Some(p))
         }
-        (_, Action::SellCard(n) | Action::InstallCard(_, _, n)) => (l.photo, e.stored.get(n).map(|p| of_card(e, p))),
+        (_, Action::SellCard(n)) => (l.photo, e.stored.get(n).map(|p| of_card(e, p, e.best_coin()))),
+        (_, Action::InstallCard(i, _, n)) => (l.photo, e.stored.get(n).zip(e.rigs.get(i)).map(|(p, s)| of_card(e, p, s.coin as usize))),
+        (_, Action::Mine(i, coin)) => (Photo::Rig, of_rig(e, i, Some(coin))),
         (_, Action::Repair(n)) => (l.photo, e.stored.get(n).map(|p| of_repaired_card(e, p))),
-        (Screen::Rig(i), Action::OpenSlot(..)) if l.photo != Photo::Nil => (l.photo, of_rig(e, i)),
-        (Screen::Rig(i), _) => (Photo::Rig, of_rig(e, i)),
+        (Screen::Rig(i), Action::OpenSlot(..)) if l.photo != Photo::Nil => (l.photo, of_rig(e, i, None)),
+        (Screen::Rig(i), _) => (Photo::Rig, of_rig(e, i, None)),
         (Screen::Slot(i, v), _) => match of_slot(i, v) {
-            Some(p) => (Photo::Card(p.model, p.state > 0.0), Some(of_card(e, &p))),
+            Some(p) => (Photo::Card(p.model, p.state > 0.0), Some(of_card(e, &p, e.rigs[i].coin as usize))),
             None => (Photo::Nil, None),
         },
         _ => (l.photo, None),
@@ -502,6 +514,7 @@ fn header(p: &mut Canvas, menu: &Menu, e: &State, hints: &Hints, screen: Screen,
         Screen::ShopRepair => (t(SHOP_TABS[2]).into(), t("FAULTY CARDS").into()),
         Screen::Slot(i, v) => (e.name(i).to_uppercase(), tf!("SLOT {n}", n = v + 1)),
         Screen::Rig(i) => (t("MINING").into(), e.name(i).to_uppercase()),
+        Screen::Mine(i) => (e.name(i).to_uppercase(), t("Coin to mine").to_uppercase()),
         _ => Default::default(),
     };
     let (x0, y0) = (X - MARGIN + SLACK, -20.0);
@@ -913,6 +926,7 @@ fn app(p: &mut Canvas, menu: &Menu, e: &State, screen: Screen) {
     let from = match screen {
         Screen::PhoneRigs => e.rigs.len(),
         Screen::PhoneCoins => market::COINS,
+        Screen::PhoneMine(_) => rows.len() - 1,
         Screen::PhoneName(_) => KEY_SAVE,
         _ => 0,
     };
@@ -923,6 +937,7 @@ fn app(p: &mut Canvas, menu: &Menu, e: &State, screen: Screen) {
         Screen::PhoneBuy(c) | Screen::PhoneSell(c) => trade(p, menu, e, c as usize, &rows, y),
         Screen::PhoneRigs => rigs(p, menu, &rows[..from], y),
         Screen::PhoneRig(i) => one_rig(p, e, i, y),
+        Screen::PhoneMine(i) => coins_of_rig(p, menu, e, i, &rows[..from], y),
         Screen::PhoneName(i) => keyboard(p, menu, &e.name(i), &rows[..from], y),
         Screen::PhonePower => power(p, menu, e, y),
         _ => home_page(p, e, y),
@@ -1216,7 +1231,7 @@ fn one_rig(p: &mut Canvas, e: &State, i: usize, buttons: f32) {
             None => status.name().into(),
         }, e: strong(TRADE, if status.trouble() { DROPPED } else { PINK }) },
         Measure { name: t("Hash rate").into(), value: format!("{mh:.0} MH/s"), e: number },
-        Measure { name: t("Income per day").into(), value: dollars(e.income_per_day(mh) as i64), e: number },
+        Measure { name: t("Income per day").into(), value: dollars(e.income_per_day(s.coin as usize, mh) as i64), e: number },
     ];
     // The load comes after the status: it is what trips the breaker.
     let wattage = s.spot.map(|_| {
@@ -1232,6 +1247,38 @@ fn one_rig(p: &mut Canvas, e: &State, i: usize, buttons: f32) {
     let after = list.len() - 2;
     list.splice(after..after, wattage);
     measures(p, &list, 128.0 + 40.0, buttons - 40.0);
+}
+
+/// The coins this rig can mine, one per card: what each makes in a day and how hard it is today.
+fn coins_of_rig(p: &mut Canvas, menu: &Menu, e: &State, i: usize, rows: &[Row], buttons: f32) {
+    app_header(p, t("Coin to mine"));
+    let Some(s) = e.rigs.get(i) else { return };
+    const BETWEEN: f32 = 24.0;
+    let warning = wrap(t("Changing coins loses the block in progress"), LABEL, Face::Robin, 704.0);
+    let foot = buttons - 40.0 - warning.len() as f32 * 61.2;
+    for (n, l) in warning.iter().enumerate() {
+        write_text(p, l, GLASS.0 / 2.0, foot + 45.6 + n as f32 * 61.2, robin(LABEL, LILAC).middle());
+    }
+    let h = ((foot - 40.0 - 152.0 + BETWEEN) / rows.len() as f32 / 3.0).floor() * 3.0 - BETWEEN;
+    for (n, l) in rows.iter().enumerate() {
+        let Action::Mine(_, coin) = l.action else { continue };
+        let (y, chosen) = (152.0 + n as f32 * (h + BETWEEN), s.coin == coin);
+        tile(p, y, h);
+        if n == menu.cursor() {
+            p.frame_box(40.0, y - 8.0, 784.0, h + 16.0, 24.0, 4.0, LILAC);
+        }
+        figures::crypto(p, coin as usize, 138.0, y + h / 2.0, 56.0);
+        let (first, second) = (y + h / 2.0 - 16.0, y + h / 2.0 + 54.0);
+        let name = robin(LABEL, if chosen { PINK } else { TEXT });
+        // Without cards the value is of each 100 MH/s, and that goes below it.
+        let (money, each) = l.value.split_once(" · ").unwrap_or((&l.value, t("in 24 h")));
+        write_text(p, &l.text, 222.0, first, name);
+        write_text(p, money, 782.0, first, that_fits(money, &[COINS, LABEL, 36.0], 520.0 - name.width(&l.text)).right());
+        let (side, color) = if chosen { (t("Chosen"), PINK) } else { (each, LILAC) };
+        let right = robin(38.0, color).right();
+        write_text(p, side, 782.0, second, right);
+        write_within(p, &difficulty(e, coin as usize), 222.0, second, robin(38.0, LILAC), 536.0 - right.width(side));
+    }
 }
 
 /// The page of the name: the field on top, the letters in the middle.
@@ -1285,7 +1332,7 @@ fn power(p: &mut Canvas, menu: &Menu, e: &State, buttons: f32) {
         Measure { name: t("To pay").into(), value: dollars(e.bill()), e: overdue },
         Measure { name: due_text.0.into(), value: due_text.1, e: overdue },
         Measure { name: t("Cost per day").into(), value: dollars(e.power_per_day() as i64), e: number },
-        Measure { name: t("Income per day").into(), value: dollars(e.income_per_day(e.mh()) as i64), e: number },
+        Measure { name: t("Income per day").into(), value: dollars(e.income() as i64), e: number },
     ];
     // What the power is like where the player is: this is what one checks before placing a rig there.
     let here = menu.here.map(|district| {
@@ -1362,8 +1409,8 @@ mod tests {
         m
     }
 
-    const IN_GAME: [Screen; 8] = [Screen::Shop(0), Screen::ShopCards, Screen::ShopRigs, Screen::ShopSell, Screen::ShopRepair, Screen::Rig(0), Screen::Slot(0, 5), Screen::Slot(0, 0)];
-    const ON_GLASS: [Screen; 14] = [Screen::Phone, Screen::PhoneCoins, Screen::PhoneCoin(0), Screen::PhoneCoin(3), Screen::PhoneCoin(4), Screen::PhoneBuy(4), Screen::PhoneBuy(6), Screen::PhoneSell(0), Screen::PhoneSell(4), Screen::PhoneRigs, Screen::PhoneRig(0), Screen::PhoneRig(3), Screen::PhoneName(0), Screen::PhonePower];
+    const IN_GAME: [Screen; 9] = [Screen::Shop(0), Screen::ShopCards, Screen::ShopRigs, Screen::ShopSell, Screen::ShopRepair, Screen::Rig(0), Screen::Mine(0), Screen::Slot(0, 5), Screen::Slot(0, 0)];
+    const ON_GLASS: [Screen; 16] = [Screen::Phone, Screen::PhoneCoins, Screen::PhoneCoin(0), Screen::PhoneCoin(3), Screen::PhoneCoin(4), Screen::PhoneBuy(4), Screen::PhoneBuy(6), Screen::PhoneSell(0), Screen::PhoneSell(4), Screen::PhoneRigs, Screen::PhoneRig(0), Screen::PhoneRig(3), Screen::PhoneMine(0), Screen::PhoneMine(3), Screen::PhoneName(0), Screen::PhonePower];
 
     #[test]
     fn every_layer_fits_the_screen_and_the_game_on_any_monitor() {
@@ -1372,7 +1419,7 @@ mod tests {
             let mut tables = vec![paint_moving(&hints(), viewport)];
             for e in [full(), State::new(1)] {
                 for screen in IN_GAME {
-                    if matches!(screen, Screen::Rig(_)) && e.rigs.is_empty() {
+                    if matches!(screen, Screen::Rig(_) | Screen::Mine(_)) && e.rigs.is_empty() {
                         continue;
                     }
                     let mut m = opened(screen);
@@ -1513,6 +1560,9 @@ mod tests {
         light.rigs.iter_mut().skip(1).for_each(|s| s.on = false);
         // The three ways the prices can be: live, turned off, and without internet in the others.
         (light.market.live, dropped.market.online) = (true, false);
+        // The rigs on the coins with the longest names, and the shop far from its usual prices.
+        (light.rigs[0].coin, fresh.rigs[0].coin) = (6, 4);
+        light.market.quotes.iter_mut().for_each(|q| q.real = q.average * 1.2);
         [full(), none_stored, fresh, dropped, light, blackout, State::new(1)]
     }
 
@@ -1532,7 +1582,7 @@ mod tests {
             for mut e in states() {
                 let has = !e.rigs.is_empty();
                 e.repairs = vec![RepairJob { model: 0, shop: has as u8, minutes: 1_440 }];
-                for screen in IN_GAME.into_iter().chain(ON_GLASS).filter(|t| has || !matches!(t, Screen::Rig(_) | Screen::Slot(..) | Screen::PhoneRig(_) | Screen::PhoneName(_))) {
+                for screen in IN_GAME.into_iter().chain(ON_GLASS).filter(|t| has || !matches!(t, Screen::Rig(_) | Screen::Mine(_) | Screen::Slot(..) | Screen::PhoneRig(_) | Screen::PhoneMine(_) | Screen::PhoneName(_))) {
                     for tab in 0..3 {
                         let mut m = opened(screen);
                         m.here = Some("Downtown");
@@ -1566,7 +1616,7 @@ mod tests {
             for text in &texts {
                 let text = Box::leak(text.to_string().into_boxed_str());
                 for form in t(text).split('|') {
-                    let shown = fill(form, &[("card", &"Tarragon X16"), ("name", &"Mining rig 4"), ("n", &6), ("hours", &24), ("value", &"$1,234,567")]);
+                    let shown = fill(form, &[("card", &"Tarragon X16"), ("name", &"Mining rig 4"), ("n", &6), ("hours", &24), ("value", &"$1,234,567"), ("coin", &"Ethereum Classic")]);
                     let wide = normal(TEXT).width(&shown);
                     assert!(wide * 0.8 <= FOOTER_END - SLACK - 41.0, "{}: {shown}: {wide}", lang.code());
                 }
@@ -1579,7 +1629,7 @@ mod tests {
         for mut e in states() {
             let has = !e.rigs.is_empty();
             e.repairs = vec![RepairJob { model: 0, shop: has as u8, minutes: 1_440 }];
-            for screen in IN_GAME.into_iter().filter(|t| has || !matches!(t, Screen::Rig(_) | Screen::Slot(..))) {
+            for screen in IN_GAME.into_iter().filter(|t| has || !matches!(t, Screen::Rig(_) | Screen::Mine(_) | Screen::Slot(..))) {
                 for tab in 0..3 {
                     let mut m = opened(screen);
                     (0..tab).for_each(|_| { m.press(Button::TabRight, &mut e, &mut Nothing); });
@@ -1626,6 +1676,19 @@ mod tests {
         // Every district fits whole on the page of the rig.
         for b in crate::districts::NAMES {
             assert!(that_fits(b, &[TRADE, COINS, LABEL, 38.0], 716.0).width(b) <= 716.0, "{b}");
+        }
+    }
+
+    #[test]
+    fn the_name_of_a_coin_never_touches_what_it_makes() {
+        // Six of the strongest card, with the price at its highest and the easiest day.
+        let mut e = full();
+        e.rigs[0].slots = [Some(Card::new(3)); SLOTS];
+        e.market.quotes.iter_mut().for_each(|q| (q.real, q.difficulty) = (q.average * 1.9, 0.8));
+        for l in opened(Screen::PhoneMine(0)).rows(&e).iter().filter(|l| l.action != Action::Back) {
+            let room = 520.0 - robin(LABEL, TEXT).width(&l.text);
+            let wide = that_fits(&l.value, &[COINS, LABEL, 36.0], room).width(&l.value);
+            assert!(wide <= room, "{}: {} takes {wide} of {room}", l.text, l.value);
         }
     }
 

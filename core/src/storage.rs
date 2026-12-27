@@ -2,12 +2,12 @@
 
 use crate::districts::NAMES;
 use crate::economy::*;
-use crate::market::{Quote, BTC, WEEK};
+use crate::market::{mined, Quote, BTC, HARDEST, LIST, WEEK};
 
 pub const LIMIT: usize = 4096;
 /// Version 2 added the property and the name of the rigs; version 3, the breaker, the outages and the cards in repair;
-/// version 4, the other coins and their prices. All are read.
-const VERSION: u8 = 4;
+/// version 4, the other coins and their prices; version 5, the coin of each rig and the difficulties. All are read.
+const VERSION: u8 = 5;
 
 struct Typing(Vec<u8>);
 
@@ -79,7 +79,7 @@ impl Reading<'_> {
     fn quote(&mut self) -> Option<Quote> {
         let (real, average, sway) = (self.price()?, self.price()?, self.f32()? as f64);
         let past = (0..self.u8()?).map(|_| Some(real * (self.u16()? as f64 / 65_535.0 * 6.0 - 3.0).exp())).collect::<Option<Vec<_>>>()?;
-        (past.len() <= WEEK).then_some(Quote { real, average, sway, past })
+        (past.len() <= WEEK).then_some(Quote { real, average, sway, past, difficulty: 1.0 })
     }
 }
 
@@ -103,6 +103,10 @@ pub fn write_text(e: &State) -> String {
         w.u64(e.paid[i].to_bits());
         w.quote(q);
     }
+    w.u8(e.day_hours);
+    for c in mined() {
+        w.f32(e.market.quotes[c].difficulty as f32);
+    }
     w.u8(e.stored.len() as u8);
     for p in &e.stored {
         w.card(p);
@@ -111,6 +115,7 @@ pub fn write_text(e: &State) -> String {
     for s in &e.rigs {
         w.u8(s.on as u8 | (s.spot.is_some() as u8) << 1 | (s.tripped as u8) << 2);
         w.u8(s.cooling);
+        w.u8(s.coin);
         w.f32(s.temperature);
         w.u64(s.block.to_bits());
         if let Some(l) = s.spot {
@@ -193,10 +198,22 @@ pub fn read_from(text: &[u8]) -> Option<State> {
             e.market.quotes[i] = r.quote()?;
         }
     }
+    if version < 5 {
+        e.draw_difficulty();
+    } else {
+        e.day_hours = r.u8()?;
+        for c in mined() {
+            e.market.quotes[c].difficulty = r.price()?.clamp(1.0 / HARDEST, HARDEST);
+        }
+    }
     e.stored = (0..r.u8()?).map(|_| r.card()).collect::<Option<_>>()?;
     for _ in 0..r.u8()? {
         let marks = r.u8()?;
         let mut s = Rig { on: marks & 1 != 0, tripped: marks & 4 != 0, cooling: r.u8()?.clamp(1, 3), ..Default::default() };
+        if version >= 5 {
+            s.coin = r.u8()?;
+            LIST.get(s.coin as usize).filter(|c| c.block > 0)?;
+        }
         s.temperature = r.f32()?;
         s.block = number(r.u64()?)?;
         if marks & 2 != 0 {
@@ -244,6 +261,7 @@ mod tests {
                 on: i % 2 == 0,
                 cooling: 1 + (i % 3) as u8,
                 temperature: 60.0 + i as f32,
+                coin: mined().nth(i).unwrap() as u8,
                 block: 1234.5,
                 spot: Some(Spot { x: -6623.1, y: 3644.4, z: 5.2, heading: 1.5 }),
                 name: "Ç".repeat(NAME_MAX),
@@ -257,6 +275,7 @@ mod tests {
         e.coins = std::array::from_fn(|i| 123_456_789 << (5 * i));
         e.paid = std::array::from_fn(|i| 1_000.5 * i as f64);
         e.market.online = false;
+        e.day_hours = 17;
         e
     }
 
@@ -271,8 +290,10 @@ mod tests {
         assert!(!v.market.online && !v.market.live);
         for (a, b) in v.market.quotes.iter().zip(&e.market.quotes) {
             assert!((a.price() / b.price() - 1.0).abs() < 1e-5 && a.past.len() == WEEK);
+            assert!((a.difficulty - b.difficulty).abs() < 1e-6);
             assert!(a.past.iter().zip(&b.past).all(|(a, b)| (a / b - 1.0).abs() < 1e-3));
         }
+        assert_eq!(([0, 1, 2, 3].map(|i| v.rigs[i].coin), v.day_hours), ([0, 4, 5, 6], 17));
         assert_eq!(v.rigs[2].spot, e.rigs[2].spot);
         assert_eq!((v.name(2), v.rigs[2].property), ("Ç".repeat(NAME_MAX), 2));
         assert!((v.rigs[0].slots[3].unwrap().state - 0.7).abs() < 0.001);
@@ -292,19 +313,24 @@ mod tests {
         assert!(read_from(b"").is_none() && read_from(b"{\"a\":1}").is_none() && read_from("data from another mod".as_bytes()).is_none());
     }
 
-    /// Written by the published 0.4.3: the third as it writes, the other two cut to what the first versions wrote.
+    /// The first three written by the published 0.4.3: the third as it writes, the other two cut to what the first
+    /// versions wrote. The fourth, by the published 0.5.0 from the third, with a block halfway.
     #[test]
-    fn saves_from_versions_1_to_3_still_work() {
+    fn saves_from_versions_1_to_4_still_work() {
         for (n, line) in include_str!("../tests/old_saves.txt").lines().enumerate() {
             let e = read_from(line.as_bytes()).unwrap();
             assert_eq!((e.coins, e.paid), ([77_000_000, 0, 0, 0, 0, 0, 0], [0.0; 7]), "version {}", n + 1);
             assert_eq!((e.sat_total, e.sold, e.stored.len(), e.rigs[0].cards(), e.rigs[0].on), (99_000_000, 12_345, 2, 6, true));
             assert_eq!(e.rigs[0].spot, Some(Spot { x: -671.89, y: 1379.42, z: 2.1, heading: 0.4 }));
-            let (name, trouble) = if n == 2 { ("Garage", 1) } else { ("Rig 1", 0) };
+            let (name, trouble) = if n >= 2 { ("Garage", 1) } else { ("Rig 1", 0) };
             assert_eq!((e.name(0).as_str(), e.outages.len(), e.repairs.len()), (name, trouble, trouble));
             assert!(e.market.online && e.market.quotes.iter().all(|q| q.past.len() == WEEK));
+            // The rigs go on with bitcoin, on the block they were in, and the coins do not start alike.
+            assert_eq!((e.rigs[0].coin, e.rigs[0].block), (BTC as u8, if n == 3 { 100_000.0 } else { 0.0 }));
+            assert!(mined().all(|c| e.market.quotes[c].difficulty != 1.0));
             // And from here on it is written in today's version.
-            assert_eq!(read_from(write_text(&e).as_bytes()).unwrap().coins, e.coins);
+            let again = read_from(write_text(&e).as_bytes()).unwrap();
+            assert_eq!((again.coins, again.rigs[0].block), (e.coins, e.rigs[0].block));
         }
     }
 
