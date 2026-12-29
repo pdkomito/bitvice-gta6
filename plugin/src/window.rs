@@ -1,8 +1,8 @@
 //! What comes from Windows: keyboard, pad, front window and safe reads of our own memory.
 
-use crate::bridge::{Outside, UiTable};
+use crate::bridge::{Outside, PadState, UiTable};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 #[link(name = "user32")]
 extern "system" {
@@ -54,7 +54,8 @@ fn memory(pos: u64, to: &mut [u8]) -> bool {
     r != 0 && read_count == to.len()
 }
 
-fn pad() -> Option<(u16, i16, i16)> {
+/// One of the four places for a pad; without an answer, the next question goes to the next place.
+fn pad() -> Option<PadState> {
     #[repr(C)]
     #[derive(Default)]
     struct State {
@@ -64,8 +65,14 @@ fn pad() -> Option<(u16, i16, i16)> {
         sticks: [i16; 4],
     }
     static F: AtomicUsize = AtomicUsize::new(0);
+    static PLACE: AtomicU32 = AtomicU32::new(0);
+    // VISE's own DLL also tells the real pad from the one made out of the keyboard.
+    static REAL: AtomicUsize = AtomicUsize::new(0);
     if F.load(Relaxed) == 0 {
-        F.store(["xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"].iter().map(|d| function(d, b"XInputGetState\0")).find(|f| *f != 0).unwrap_or(1), Relaxed);
+        let real = function("xinput1_4.dll", b"vise_xinput_get_raw_state\0");
+        let common = ["xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"].iter().map(|d| function(d, b"XInputGetState\0")).find(|f| *f != 0);
+        REAL.store(real, Relaxed);
+        F.store(if real != 0 { real } else { common.unwrap_or(1) }, Relaxed);
     }
     let f = F.load(Relaxed);
     if f <= 1 {
@@ -73,7 +80,12 @@ fn pad() -> Option<(u16, i16, i16)> {
     }
     let f: extern "system" fn(u32, *mut State) -> u32 = unsafe { std::mem::transmute(f) };
     let mut e = State::default();
-    (f(0, &mut e) == 0).then_some((e.buttons, e.sticks[0], e.sticks[1]))
+    let place = PLACE.load(Relaxed);
+    if f(place, &mut e) != 0 {
+        PLACE.store((place + 1) % 4, Relaxed);
+        return None;
+    }
+    Some(PadState { buttons: e.buttons, stick: [e.sticks[0], e.sticks[1]], real: REAL.load(Relaxed) != 0 })
 }
 
 fn ui_table(t: &mut UiTable) -> bool {

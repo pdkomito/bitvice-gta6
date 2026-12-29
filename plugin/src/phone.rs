@@ -22,6 +22,8 @@ pub struct Locks {
     release_at: Option<f64>,
     /// Accept is locked because of the highlighted icon, with the app still closed.
     on_icon: bool,
+    /// How many Back presses VISE took from the phone since the app opened.
+    pub backs: u32,
 }
 
 impl Locks {
@@ -78,9 +80,17 @@ impl Locks {
         self.release_one(p, BACK);
         self.release_one(p, REMINDERS);
     }
-    /// How many Back presses VISE took from the phone since the last question.
-    pub fn back_presses_held(&self, p: &Bridge) -> Option<u32> {
-        self.held[BACK].then(|| p.held_presses(PRESSES[BACK])).flatten()
+    /// The app has just opened: the presses VISE counted until now did not come from the player inside it.
+    pub fn forget_presses(&mut self, p: &Bridge) {
+        self.presses_held(p);
+        self.backs = 0;
+    }
+    /// Did VISE take Accept or Back from the phone since the last question? The phone hears any pad, and also the ones the
+    /// mod does not.
+    pub fn presses_held(&mut self, p: &Bridge) -> [(Key, bool); 2] {
+        let [accepts, backs] = [OPEN, BACK].map(|i| self.held[i].then(|| p.held_presses(PRESSES[i])).flatten().unwrap_or(0));
+        self.backs += backs;
+        [(Key::Accept, accepts > 0), (Key::Back, backs > 0)]
     }
 }
 
@@ -114,7 +124,8 @@ impl Reopening {
         }
         let Some(elapsed) = self.closed_at.map(|t| now - t) else { return };
         if !is_free {
-            self.closed_at = None;
+            // The button has another use now: a press of before does not count, and one that goes on neither.
+            (self.wanted, self.was_down) = (false, true);
         } else if elapsed < LATE_NOTICE {
             p.disable_control(PHONE);
             let is_down = keys.phone_down(p, now);
@@ -188,6 +199,137 @@ impl HomeIcon {
     }
 }
 
+/// The icons of the home screen are in rows of four. Left and Right go on to the row before and after, and at the ends the
+/// highlight stays.
+const IN_A_ROW: i32 = 4;
+const STEPS: [(Key, i32); 4] = [(Key::Left, -1), (Key::Right, 1), (Key::Up, -IN_A_ROW), (Key::Down, IN_A_ROW)];
+/// An arrow held for longer may walk more than one icon.
+const HOLD: f64 = 0.4;
+/// VISE says where the highlight went a little after the arrow.
+const ANSWER: f64 = 0.25;
+/// A phone being put away is still in the hand for less than this.
+const PUTTING_AWAY: f64 = 1.0;
+
+/// VISE 1.1.0 can forget the home screen with the phone in the player's hand: about 1.2 s after some openings the game gets
+/// rid of the old screen, and VISE takes that for the new one. The phone goes on as usual and the locks still work, but
+/// nobody says which icon is highlighted anymore: the mod follows it by the arrows.
+#[derive(Default)]
+pub struct Forgotten {
+    is_on: bool,
+    was_open: bool,
+    /// Something was pressed that can take the player out of the home screen.
+    has_left: bool,
+    /// The apps of the home screen, in order, from while VISE knew: empty until the app is among them.
+    icons: Vec<u32>,
+    slot: i32,
+    /// Fillings and place of VISE's last answer.
+    seen: (u64, i32),
+    /// When to ask again for the icons it did not give, and the filling in which they were asked for because they changed.
+    ask_at: f64,
+    asked_in: Option<u64>,
+    /// Where an arrow pressed just now takes the highlight, while VISE does not say it.
+    next: Option<(i32, f64)>,
+    before: [bool; COUNT],
+    /// The last time each button was not down.
+    up_at: [f64; COUNT],
+    /// Since when, until the log says it.
+    since: Option<f64>,
+    is_pressed: bool,
+}
+
+impl Forgotten {
+    /// VISE does not know the home screen, and the player has it in hand.
+    pub fn is_on(&self) -> bool {
+        self.is_on
+    }
+    pub fn on_ours(&self, app: u32) -> bool {
+        self.is_on && self.is_at(app)
+    }
+    fn is_at(&self, app: u32) -> bool {
+        self.icons.get(self.slot as usize) == Some(&app)
+    }
+    /// Another save has other apps.
+    pub fn forget_icons(&mut self) {
+        (self.icons, self.asked_in) = (Vec::new(), None);
+    }
+
+    /// The question takes from 0.5 to 20 ms, so it is asked once, and again when the highlight is on an icon that is not the
+    /// one the mod knows there: the story unlocks apps.
+    fn learn_icons(&mut self, p: &Bridge, now: f64, s: &HomeScreen, app: u32) {
+        let is_known = s.slot < 0 || s.tile == 0 || self.icons.get(s.slot as usize) == Some(&s.tile);
+        let is_new = !is_known && self.asked_in != Some(s.fills);
+        if self.icons.is_empty() && now >= self.ask_at || !self.icons.is_empty() && is_new {
+            self.ask_at = now + 0.25;
+            if is_new {
+                self.asked_in = Some(s.fills);
+            }
+            self.icons = p.home_icons().filter(|all| all.contains(&app)).unwrap_or_default();
+        }
+    }
+    /// Accept was pressed on the app's icon in this frame.
+    pub fn is_pressed(&self) -> bool {
+        self.is_pressed
+    }
+
+    fn step(&self, pressed: &[bool; COUNT]) -> Option<i32> {
+        let how_many = self.icons.len() as i32;
+        let to = STEPS.iter().filter(|s| pressed[s.0 as usize]).fold(self.slot, |at, s| if (0..how_many).contains(&(at + s.1)) { at + s.1 } else { at });
+        (to != self.slot).then_some(to)
+    }
+
+    /// Every frame. `down`: the buttons of whoever is at the home screen, and none while something of the mod is open.
+    /// `in_app`: the mod's app is the one on the phone.
+    pub fn tend(&mut self, p: &Bridge, now: f64, who: Id, down: Option<[bool; COUNT]>, in_app: bool, app: u32) {
+        let is_open = p.phone_open();
+        let was_open = std::mem::replace(&mut self.was_open, is_open);
+        let pressed: [bool; COUNT] = std::array::from_fn(|i| down.is_some_and(|d| d[i]) && !self.before[i]);
+        self.before = down.unwrap_or([true; COUNT]);
+        for i in (0..COUNT).filter(|i| down.is_none_or(|d| !d[*i])) {
+            self.up_at[i] = now;
+        }
+        let press = |t: Key| pressed[t as usize];
+        self.is_pressed = false;
+        if is_open {
+            if !was_open && !std::mem::take(&mut self.is_on) {
+                // The highlight begins on the first icon, and VISE only says so when it moves.
+                (self.slot, self.has_left, self.next) = (0, false, None);
+            }
+            if let Some(to) = self.step(&pressed) {
+                self.next = Some((to, now));
+            }
+            if let Some(s) = p.home_screen() {
+                self.learn_icons(p, now, &s, app);
+                if std::mem::replace(&mut self.seen, (s.fills, s.slot)) != (s.fills, s.slot) && s.slot >= 0 {
+                    (self.slot, self.has_left, self.next) = (s.slot, false, None);
+                }
+            }
+            self.has_left |= press(Key::Accept) && !self.is_at(app) || press(Key::Back) || press(Key::Alt);
+            return;
+        }
+        if was_open {
+            if let Some((to, _)) = self.next.take().filter(|n| now - n.1 < ANSWER) {
+                self.slot = to;
+            }
+            self.is_on = !self.icons.is_empty() && (in_app || !self.has_left);
+            self.since = Some(now);
+        }
+        self.is_on = self.is_on && in_hand(p, who);
+        if !self.is_on {
+            return;
+        }
+        if self.since.take_if(|t| now - *t >= PUTTING_AWAY).is_some() {
+            p.log_line("phone: VISE lost sight of the home screen; the mod follows the highlighted icon by the arrows");
+        }
+        if let Some(to) = self.step(&pressed) {
+            self.slot = to;
+        }
+        let is_held = STEPS.iter().any(|s| now - self.up_at[s.0 as usize] > HOLD);
+        self.is_pressed = press(Key::Accept) && self.is_at(app);
+        // The phone went away, another app or the Reminders opened, or the highlight may be anywhere.
+        self.is_on = !(is_held || press(Key::Back) || press(Key::Alt) || press(Key::Accept) && !self.is_pressed);
+    }
+}
+
 /// The ways to put the phone away, from the one closest to what the player does to the roughest.
 const PHASES: [&str; 4] = ["Back through the game's control", "the player's Back key", "phone state", "delete the phone"];
 const EACH: f64 = 0.6;
@@ -199,6 +341,8 @@ const TAP: f64 = 0.06;
 /// screen.
 pub struct Lowering {
     pub rig: usize,
+    /// VISE does not know the phone is open: the player's hand says it, and takes longer.
+    by_hand: bool,
     since: f64,
     phase: usize,
     frames: u32,
@@ -206,14 +350,15 @@ pub struct Lowering {
 }
 
 impl Lowering {
-    pub fn new(rig: usize, now: f64) -> Self {
-        Lowering { rig, since: now, phase: 0, frames: 0, key: None }
+    pub fn new(rig: usize, now: f64, by_hand: bool) -> Self {
+        Lowering { rig, by_hand, since: now, phase: 0, frames: 0, key: None }
     }
 
     /// Every frame. True when the phone went down, or when there is nothing left to try.
     pub fn update(&mut self, p: &Bridge, now: f64, who: Id, back: u8) -> bool {
         let passed = now - self.since;
-        if !p.phone_open() {
+        let each = if self.by_hand { 2.0 * EACH } else { EACH };
+        if !p.phone_open() && !(self.by_hand && in_hand(p, who)) {
             self.release(p);
             p.log_line(&format!("phone put away in {passed:.2} s, in stage {}: {}", self.phase + 1, PHASES[self.phase]));
             return true;
@@ -221,12 +366,12 @@ impl Lowering {
         if self.key.is_some_and(|(_, at)| now - at >= TAP && self.frames >= FRAMES) {
             self.release(p);
         }
-        if passed >= EACH * PHASES.len() as f64 {
+        if passed >= each * PHASES.len() as f64 {
             self.release(p);
             p.log_line(&format!("the phone did not go away in {passed:.1} s: the rig goes with it in hand"));
             return true;
         }
-        let phase = ((passed / EACH) as usize).min(PHASES.len() - 1);
+        let phase = ((passed / each) as usize).min(PHASES.len() - 1);
         if phase != self.phase {
             (self.phase, self.frames) = (phase, 0);
         }

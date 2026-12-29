@@ -4,11 +4,12 @@
 //! `market::read` refuses whatever is not a list of believable prices.
 
 use crate::bridge::Bridge;
+use crate::thread;
 use bitvice_core::market::{self, Feed, Market, BTC, COINS};
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -63,7 +64,10 @@ impl Web {
             let (outbox, inbox) = channel();
             let stop = Arc::new(AtomicBool::new(false));
             self.due = now + AGAIN;
-            if start(Job { download, outbox, stop: stop.clone() }) {
+            let until = stop.clone();
+            // Nobody may be listening anymore. If it fails, the outbox closes: the same as no answer.
+            let request = move || drop(outbox.send(download(&until)));
+            if thread::start(Box::new(request)) {
                 self.asked = Some((inbox, stop, Instant::now()));
             } else {
                 p.log_once(0x500, "market: Windows did not give a thread; last prices kept");
@@ -102,55 +106,6 @@ impl Drop for Web {
     fn drop(&mut self) {
         self.forget();
     }
-}
-
-// The thread --------------------------------------------------------------------------------------------------------------
-
-struct Job {
-    download: Download,
-    outbox: Sender<Feed>,
-    stop: Arc<AtomicBool>,
-}
-
-#[link(name = "kernel32")]
-extern "system" {
-    fn CreateThread(security: *const c_void, stack: usize, start: extern "system" fn(*mut c_void) -> u32, with: *mut c_void, flags: u32, id: *mut u32) -> *mut c_void;
-    fn CloseHandle(handle: *mut c_void) -> i32;
-    fn GetModuleHandleExW(flags: u32, name: *const c_void, module: *mut *mut c_void) -> i32;
-    fn FreeLibraryAndExitThread(module: *mut c_void, code: u32) -> !;
-}
-
-/// The module this code is in, held so that it is not unloaded while a request is on its way.
-fn hold() -> Option<*mut c_void> {
-    const FROM_ADDRESS: u32 = 4;
-    let mut module = null_mut();
-    let held = unsafe { GetModuleHandleExW(FROM_ADDRESS, work as *const c_void, &mut module) } != 0;
-    (held && !module.is_null()).then_some(module)
-}
-
-fn start(job: Job) -> bool {
-    let Some(module) = hold() else { return false };
-    let with = Box::into_raw(Box::new((job, module)));
-    unsafe {
-        let thread = CreateThread(null(), 0, work, with.cast(), 0, null_mut());
-        if thread.is_null() {
-            drop(Box::from_raw(with));
-            // The module stays held: harmless, and nothing else can let go of it from here.
-            return false;
-        }
-        CloseHandle(thread);
-    }
-    true
-}
-
-/// It leaves by the door that also lets go of the module: returning would run code that may no longer be there.
-extern "system" fn work(with: *mut c_void) -> u32 {
-    let (job, module) = *unsafe { Box::from_raw(with.cast::<(Job, *mut c_void)>()) };
-    let feed = std::panic::catch_unwind(|| (job.download)(&job.stop)).unwrap_or_default();
-    // Nobody may be listening anymore.
-    let _ = job.outbox.send(feed);
-    drop(job);
-    unsafe { FreeLibraryAndExitThread(module, 0) }
 }
 
 // The requests ------------------------------------------------------------------------------------------------------------

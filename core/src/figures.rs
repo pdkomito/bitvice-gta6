@@ -193,9 +193,21 @@ pub fn has_key(number: u8) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Hint {
     Key(u8),
-    /// "A", "B", "LB"...
+    /// "A", "B", "LB"... and, on a PlayStation pad, "cross", "circle", "square" and "triangle".
     Pad(&'static str),
 }
+
+/// The lines of a PlayStation button, in parts of the button and from its center.
+fn shape(name: &str) -> &'static [&'static [(f32, f32)]] {
+    match name {
+        "cross" => &[&[(-0.19, -0.19), (0.19, 0.19)], &[(0.19, -0.19), (-0.19, 0.19)]],
+        "square" => &[&[(-0.19, -0.19), (0.19, -0.19), (0.19, 0.19), (-0.19, 0.19), (-0.19, -0.19)]],
+        "triangle" => &[&[(0.0, -0.26), (0.24, 0.15), (-0.24, 0.15), (0.0, -0.26)]],
+        _ => &[],
+    }
+}
+/// How thick those lines are.
+const STROKE: f32 = 0.085;
 
 /// Draws the button in a square and returns the width used. What cannot be pressed now is dimmed.
 pub fn button(t: &mut Canvas, d: Hint, x: f32, y: f32, side: f32, can: bool) -> f32 {
@@ -212,11 +224,27 @@ pub fn button(t: &mut Canvas, d: Hint, x: f32, y: f32, side: f32, can: bool) -> 
             let (dark, light) = ((17, 17, 17, 1.0), (tone, tone, tone, 1.0));
             // The light part takes 28 of 30, as in the game's frames; the dark outline stays outside.
             let d = side * 28.0 / 30.0;
-            let (w, h) = (d, if name.chars().count() > 1 { d * 0.72 } else { d });
+            let shape = shape(name);
+            let is_word = shape.is_empty() && name != "circle" && name.chars().count() > 1;
+            let (w, h) = (d, if is_word { d * 0.72 } else { d });
             let (bx, by) = (x + (side - w) / 2.0, y + (side - h) / 2.0);
             t.rounded(bx - 1.5, by - 1.5, w + 3.0, h + 3.0, h / 2.0 + 1.5, dark);
             t.rounded(bx, by, w, h, h / 2.0, light);
-            let height_px = h * if name.chars().count() > 1 { 0.46 } else { 0.5 };
+            let at = |(px, py): (f32, f32)| (bx + w / 2.0 + px * d, by + h / 2.0 + py * d);
+            if name == "circle" {
+                let r = d * 0.25;
+                let [cx, cy] = [bx + w / 2.0, by + h / 2.0];
+                t.frame_box(cx - r, cy - r, 2.0 * r, 2.0 * r, r, d * STROKE, dark);
+            }
+            for line in shape {
+                t.risk(&line.iter().copied().map(at).collect::<Vec<_>>(), d * STROKE, dark);
+                // The corners are round, like the ends of the lines.
+                line.iter().for_each(|p| t.circle(at(*p).0, at(*p).1, d * STROKE / 2.0, dark));
+            }
+            if name == "circle" || !shape.is_empty() {
+                return side;
+            }
+            let height_px = h * if is_word { 0.46 } else { 0.5 };
             t.text(name, x + side / 2.0, y + (side - height_px) / 2.0, letter(height_px, Face::Heavy, dark));
             side
         }

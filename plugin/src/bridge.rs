@@ -94,6 +94,7 @@ pub mod screen {
     pub const MAP_STYLE_ADD: usize = 61;
     pub const MAP_SPRITE_ADD: usize = 63;
     pub const PICTURE_RGBA: usize = 71;
+    pub const PHONE_GRID_SNAPSHOT: usize = 72;
     pub const TEXT_CLEAR: usize = 75;
     pub const PHONE_SCREEN_STATE: usize = 76;
     pub const PHONE_OVERLAY_SET: usize = 77;
@@ -123,6 +124,27 @@ pub struct HomeScreen {
     pub owner: u32,
     pub reserved: u32,
     pub label: [u8; 64],
+}
+
+/// The icons of the phone's home screen (`vise_gameui_phone_grid_v1`).
+#[repr(C)]
+pub struct PhoneGrid {
+    pub size: u32,
+    pub count: u32,
+    pub list_changes: u32,
+    pub focused: i32,
+    pub inputs: u32,
+    pub reserved: u32,
+    pub tiles: [PhoneTile; 64],
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PhoneTile {
+    pub app: u32,
+    pub label: u32,
+    pub icon: u64,
+    pub is_on: u32,
+    pub has_dot: u32,
 }
 
 /// A figure for a map icon (`vise_gameui_map_sprite_v1`). What is not used goes as zero.
@@ -159,12 +181,22 @@ pub struct MapStyle {
     pub category: u32,
 }
 
+/// A pad, as XInput tells it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PadState {
+    pub buttons: u16,
+    /// The left stick, sideways and up.
+    pub stick: [i16; 2],
+    /// The one in the player's hands, and not the one some program makes out of the keyboard.
+    pub real: bool,
+}
+
 /// What comes from outside the game: keyboard, pad, window, memory and the screen table. The tests plug in their own.
 #[derive(Clone, Copy)]
 pub struct Outside {
     pub key: fn(u8) -> bool,
-    /// Buttons, left stick sideways and up. Empty without a pad.
-    pub pad: fn() -> Option<(u16, i16, i16)>,
+    /// Empty without a pad.
+    pub pad: fn() -> Option<PadState>,
     pub in_front: fn() -> bool,
     pub ui_table: fn(&mut UiTable) -> bool,
     pub memory: fn(u64, &mut [u8]) -> bool,
@@ -205,8 +237,26 @@ pub struct Cost {
     pub which: u64,
 }
 
-/// In `Cost`, the delivery of an image, which is not a game function.
+/// In `Cost`, what is not a game function: the delivery of an image, the question about the phone's icons and a line in the
+/// log.
 pub const DELIVERY: u64 = 1;
+pub const ICONS: u64 = 2;
+pub const LINE: u64 = 3;
+
+/// The part of the mod at work now, since when, and the one that took the longest in this frame. It also shows what is not a
+/// call to the game: a question to Windows or to VISE, a drawing, a file.
+#[derive(Clone, Copy, Debug)]
+pub struct Parts {
+    name: &'static str,
+    since: Instant,
+    pub slowest: (f64, &'static str),
+}
+
+impl Parts {
+    fn now(name: &'static str) -> Self {
+        Parts { name, since: Instant::now(), slowest: (0.0, "") }
+    }
+}
 
 pub struct Bridge {
     h: *const Host,
@@ -215,6 +265,7 @@ pub struct Bridge {
     seen_topics: Mutex<HashSet<u64>>,
     pub sprites: std::cell::Cell<u32>,
     pub spent: std::cell::Cell<Cost>,
+    parts: std::cell::Cell<Parts>,
 }
 
 unsafe impl Send for Bridge {}
@@ -281,12 +332,14 @@ impl Bridge {
     /// # Safety
     /// `h` must be the table VISE handed over and stay valid until the mod leaves.
     pub unsafe fn new(h: *const Host, outside: Outside) -> Self {
-        Bridge { h, ui_table: None, outside, seen_topics: Mutex::new(HashSet::new()), sprites: std::cell::Cell::new(0), spent: Default::default() }
+        Bridge { h, ui_table: None, outside, seen_topics: Mutex::new(HashSet::new()), sprites: std::cell::Cell::new(0), spent: Default::default(), parts: std::cell::Cell::new(Parts::now("")) }
     }
 
     pub fn log_line(&self, text: &str) {
         let t = format!("bitvice: {text}");
+        let start = Instant::now();
         unsafe { ((*self.h).log)((*self.h).ctx, 2, View { datum: t.as_ptr(), size: t.len() }) }
+        self.tally(LINE, start);
     }
 
     /// True only the first time for each subject.
@@ -309,6 +362,20 @@ impl Bridge {
             }
         }
         self.ui_table.is_some()
+    }
+
+    /// From here on, the time belongs to this part of the mod. It gives back the one from before.
+    pub fn part(&self, name: &'static str) -> &'static str {
+        let g = self.parts.get();
+        let now = Parts::now(name);
+        let ms = now.since.duration_since(g.since).as_secs_f64() * 1000.0;
+        self.parts.set(Parts { slowest: if ms > g.slowest.0 { (ms, g.name) } else { g.slowest }, ..now });
+        g.name
+    }
+    /// The frame is over: the part that took the longest, and how long.
+    pub fn slowest_part(&self) -> (f64, &'static str) {
+        self.part("");
+        self.parts.replace(Parts::now("")).slowest
     }
 
     fn tally(&self, which: u64, start: Instant) {
@@ -481,6 +548,11 @@ impl Bridge {
     pub fn disable_control(&self, action: u32) {
         self.invoke(0xF863_0943_0166_4992, a().i32(0).u32(action).b(false));
     }
+    /// Is the button of this action down? It answers for any pad the game reads, and no longer in a frame where the
+    /// action was disabled.
+    pub fn control_down(&self, action: u32) -> bool {
+        self.invoke(0x6A8D_A5B5_0C5D_E432, a().i32(0).u32(action)).is_some_and(|c| c[0] as u32 != 0)
+    }
     /// As if the player pressed the button of this action in the next frame.
     fn press_on_pad(&self, action: u32) {
         self.invoke(0x045C_4FA1_175D_A798, a().i32(0).u32(action).f(1.0));
@@ -649,6 +721,21 @@ impl Bridge {
         let mut s: HomeScreen = unsafe { std::mem::zeroed() };
         s.size = std::mem::size_of::<HomeScreen>() as u32;
         (self.succeeded("phone_screen_state", f(ctx, &mut s)) && s.is_open != 0).then_some(s)
+    }
+    /// The apps on the phone's home screen, in order. The question may be slow.
+    pub fn home_icons(&self) -> Option<Vec<u32>> {
+        let (ctx, f) = self.from_table(screen::PHONE_GRID_SNAPSHOT)?;
+        let f: extern "C" fn(*mut c_void, *mut PhoneGrid) -> i32 = unsafe { std::mem::transmute(f) };
+        let mut g: PhoneGrid = unsafe { std::mem::zeroed() };
+        g.size = std::mem::size_of::<PhoneGrid>() as u32;
+        let start = Instant::now();
+        let r = f(ctx, &mut g);
+        self.tally(ICONS, start);
+        // It has no answer while the icons are being filled: that is not a failure.
+        if r != 0 {
+            return None;
+        }
+        Some(g.tiles[..(g.count as usize).min(64)].iter().map(|t| t.app).collect())
     }
     /// While on, the phone's home screen does not get this button press: it belongs to the mod's screen. Every "on"
     /// needs an "off", or the phone stops responding.
@@ -822,6 +909,7 @@ mod tests {
         // The last function of the table the mod uses, counted in the header of VISE 0.9.8.
         assert_eq!(offset_of!(UiTable, f) + 8 * screen::PHONE_APP_DOT, 760);
         assert_eq!((size_of::<HomeScreen>(), offset_of!(HomeScreen, tile), offset_of!(HomeScreen, fills), offset_of!(HomeScreen, label)), (128, 24, 32, 64));
+        assert_eq!((size_of::<PhoneTile>(), size_of::<PhoneGrid>(), offset_of!(PhoneGrid, tiles)), (24, 1560, 24));
         assert_eq!(offset_of!(Host, invoke_native), 64);
         assert_eq!(size_of::<PluginInfo>(), 56);
     }

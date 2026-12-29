@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.2
+
+- **BitVice now listens to the game's own controller actions**, so it should work with any controller the game accepts, PlayStation ones included. With some of them the app opened, but Back did not return to the phone.
+- **The buttons on screen are the ones of your controller**, Xbox or PlayStation. You can go from keyboard to controller and back at any time.
+- **The app opens even when VISE loses sight of the phone.** A second after some openings VISE could forget the phone in your hand, and the BitVice icon did nothing until you put it away.
+- With a menu of BitVice open over the phone, the arrows no longer move the highlight of the phone behind it.
+- With an Xbox controller, a program that presses keys for it, such as Steam, no longer gets in the way.
+- **Fewer hitches:** reading your keys and looking for a controller no longer hold a frame, the phone's icons are asked for once instead of at every opening, and the save is read once instead of twice when the game loads.
+- `vise.log` says where each button of the controller was heard from, and which part of the mod took long in a slow frame.
+
 ## 0.5.1
 
 - **Choose what each rig mines:** Bitcoin, Dogecoin, Litecoin or Ethereum Classic, on the phone or at the rig, with what each would make in a day.

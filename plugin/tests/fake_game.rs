@@ -5,13 +5,14 @@
 use bitvice::game::Mod;
 use bitvice::props::CARDS;
 use bitvice::bridge::*;
-use bitvice::keys::menu_actions;
+use bitvice::keys::{menu_actions, Pad};
 use bitvice::glass::Route;
 use bitvice_core::economy::*;
 use bitvice_core::menu::{Balances, Screen, SHOPS};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_void, CStr};
+use std::sync::Mutex;
 
 #[derive(Clone, Debug)]
 struct Object {
@@ -97,6 +98,8 @@ struct Style {
     in_3d: bool,
     /// The phone moves its highlight even with the arrows of the menu disabled.
     arrows_leak: bool,
+    /// Which of the game's families of actions answer to a pad: 1 its menus, 2 its scripts, 4 its front end.
+    families: u8,
     /// VISE hears that the old home screen is gone only 2.5 s after the phone closes, and takes it for the open one.
     late_notice: bool,
 }
@@ -119,6 +122,8 @@ struct Game {
     rooms: Vec<Room>,
     /// Each of the calls that can be heavy, with its frame; zero is a memory read.
     heavy_calls: Vec<(i32, u64)>,
+    /// The frames that waited for an answer about a pad that does not exist.
+    no_pad: Vec<i32>,
     /// A function that takes this many milliseconds.
     sluggish: Option<(u64, u64)>,
     order: i32,
@@ -179,6 +184,11 @@ struct Game {
     contents: HashMap<u64, u64>,
     worst_loose: usize,
     saves: HashMap<String, Vec<u8>>,
+    /// Each time the mod asked for a name, with its frame, and how long the first question about a name takes in each load:
+    /// VISE reads the file of the save again.
+    save_reads: Vec<(i32, String)>,
+    save_takes: u64,
+    read_in: HashSet<(String, u64)>,
     /// A name whose reading failed at this load: the game says nothing about it.
     failed_name: &'static str,
     generation: u64,
@@ -189,6 +199,13 @@ struct Game {
     /// The icon the phone highlights, which one VISE thinks it is (0 when it forgot), and whether Accept works on it.
     highlight: u32,
     known: u32,
+    /// VISE says one frame later where the highlight went, and what it said in the frame before.
+    says_late: bool,
+    /// How many times the mod asked where the icons are: it may be slow.
+    grids: usize,
+    /// How many apps the story put before the others, on the home screen.
+    unlocked: i32,
+    known_before: u32,
     selectable: bool,
     /// How many times the phone filled its home screen, and the game's apps opened from it.
     fills: u64,
@@ -199,7 +216,7 @@ struct Game {
     kept: Vec<u32>,
     /// The interaction prompts take no key press in this frame.
     blocked: bool,
-    arrows: [bool; 2],
+    arrows: [bool; 4],
     point: bool,
     about: i32,
     locks: HashMap<u32, i32>,
@@ -213,10 +230,37 @@ thread_local! {
     static GAME: Cell<*mut Game> = const { Cell::new(std::ptr::null_mut()) };
     static KEYS: RefCell<[bool; 256]> = const { RefCell::new([false; 256]) };
     static BUTTONS: Cell<Option<u16>> = const { Cell::new(None) };
+    /// The buttons of a pad that only the game reads, such as a DualSense: XInput knows nothing about it.
+    static GAME_PAD: Cell<u16> = const { Cell::new(0) };
     static MEMORY: RefCell<HashMap<u64, Vec<u8>>> = RefCell::new(HashMap::new());
 }
 
 const BASE: u64 = 0x7FF6_0000_0000;
+
+/// What a thread that is not the game's sees: the memory, whether there is a pad, and whether it has to wait. Only one test
+/// at a time uses it.
+static APART: Mutex<Option<HashMap<u64, Vec<u8>>>> = Mutex::new(None);
+static PAD_APART: AtomicBool = AtomicBool::new(false);
+static WAIT_APART: AtomicBool = AtomicBool::new(false);
+static ONE_APART: Mutex<()> = Mutex::new(());
+
+fn on_game_thread() -> bool {
+    !GAME.get().is_null()
+}
+fn wait_apart() {
+    while WAIT_APART.load(SeqCst) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+fn find(m: &HashMap<u64, Vec<u8>>, pos: u64, to: &mut [u8]) -> bool {
+    m.iter().any(|(o, d)| {
+        let fits = pos >= *o && pos + to.len() as u64 <= o + d.len() as u64;
+        if fits {
+            to.copy_from_slice(&d[(pos - o) as usize..][..to.len()]);
+        }
+        fits
+    })
+}
 
 fn v3(a: u64, b: u64) -> V3 {
     [f32::from_bits(a as u32), f32::from_bits((a >> 32) as u32), f32::from_bits(b as u32)]
@@ -246,10 +290,35 @@ const REMINDERS: u32 = 0x42AB_4B87;
 const APP: u32 = 77;
 const PHONE: u32 = 0x4CF8_71D0;
 const FADED: u32 = 0x5E18_DE2B;
+/// The home screen: BitVice is the third icon of the last row, and the others are any apps of the game.
+const ICONS: i32 = 16;
+const OTHER: u32 = 0x1000;
+/// An app that the story unlocks.
+const NEW: u32 = 0x2000;
+fn icon_at(slot: i32) -> u32 {
+    match slot { 14 => APP, 10 => FADED, _ => OTHER + slot as u32 }
+}
+fn slot_of(icon: u32) -> i32 {
+    match icon { APP => 14, FADED => 10, _ => (icon - OTHER) as i32 }
+}
 /// Two of the texts that tell which language the game is in.
 const SHOWER: u32 = 0x5181_EBCA;
 const GAME_WORD: u32 = 0xA08A_BCF1;
 const ELECTRONICS: &str = "Electronics store. Sells headphones, earphones, and phone cases.";
+
+/// Each button of the pad in the three families of the game's actions: menus, scripts and front end.
+const PAD_ACTIONS: [(u16, [u32; 3]); 10] = [
+    (0x1000, [0x43DB_F61F, 0x3793_3367, 0xC7B5_340A]),
+    (0x2000, [0x3085_88E6, 0x22A3_B800, 0x156F_7119]),
+    (0x4000, [0xFBD7_B3E6, 0xA4DB_0458, 0x6DB8_C62F]),
+    (0x8000, [0xD596_CFB0, 0x771D_6E13, 0x7C01_62C0]),
+    (0x0100, [0xCBD5_B26E, 0xE624_C062, 0xE885_EF16]),
+    (0x0200, [0x110A_D1D2, 0x91E9_231C, 0x17BE_C168]),
+    (0x0001, [0x911C_B09E, 0x0DC1_5ADD, 0x6319_DB71]),
+    (0x0002, [0x4403_F97F, 0xB1DA_5574, 0x05CA_7C52]),
+    (0x0004, [0xAD7F_CC5B, 0x1AF8_1D9E, 0xA65E_BAB4]),
+    (0x0008, [0x65F9_EC5B, 0x82A9_B758, 0xDEB3_4313]),
+];
 
 impl Game {
     fn object(&mut self, id: u64, usage: &str) -> Option<&mut Object> {
@@ -287,6 +356,17 @@ impl Game {
         }
     }
 
+    /// The icon in a place of the home screen, and the place of an icon.
+    fn icon_in(&self, slot: i32) -> u32 {
+        if slot < self.unlocked { NEW + slot as u32 } else { icon_at(slot - self.unlocked) }
+    }
+    fn place_of(&self, icon: u32) -> i32 {
+        if (NEW..NEW + 64).contains(&icon) { (icon - NEW) as i32 } else { slot_of(icon) + self.unlocked }
+    }
+    fn how_many_icons(&self) -> i32 {
+        ICONS + self.unlocked
+    }
+
     fn lock(&self, keypress: u32) -> bool {
         self.locks.get(&keypress).is_some_and(|n| *n > 0) && !self.manner.lock_leaks
     }
@@ -297,10 +377,36 @@ impl Game {
         self.fills += 1;
         self.move_to(icon);
     }
+    /// The player opens it: the highlight is on the first icon, and VISE only knows it from the first arrow on.
+    fn open_phone_anew(&mut self) {
+        self.open_phone(self.icon_in(0));
+        self.known = 0;
+    }
     /// The highlight goes to another icon, and VISE hears about it.
     fn move_to(&mut self, icon: u32) {
         (self.highlight, self.known, self.selectable) = (icon, icon, icon != FADED);
     }
+    /// The game's actions that are down now, by the pad and by the keyboard, which reaches the game as if it were one: for it
+    /// Q is RB, E is the right of the D-pad and Esc is B.
+    fn controls_down(&self) -> Vec<u32> {
+        let mut bits = GAME_PAD.get() | BUTTONS.get().unwrap_or(0);
+        for (key, bit) in [(0x51, 0x0200), (0x45, 0x0008), (0x1B, 0x2000), (ENTER, 0x1000), (self.back_key, 0x2000)] {
+            bits |= if KEYS.with_borrow(|k| k[key as usize]) { bit } else { 0 };
+        }
+        let mut v = Vec::new();
+        for (bit, actions) in PAD_ACTIONS {
+            for (i, action) in actions.into_iter().enumerate() {
+                if bits & bit != 0 && self.manner.families & 1 << i != 0 {
+                    v.push(action);
+                }
+            }
+        }
+        if bits & 1 != 0 {
+            v.push(PHONE);
+        }
+        v
+    }
+
     /// Accept on the home screen: the lock takes it first; then VISE, if it knows the icon; what is left is the game's.
     fn phone_accept(&mut self) {
         if !self.phone || !self.selectable {
@@ -308,7 +414,7 @@ impl Game {
         }
         if self.lock(OPEN) {
             *self.held_back.entry(OPEN).or_default() += 1;
-        } else if self.known == APP {
+        } else if self.known == APP && !self.is_lost {
             self.launched = true;
         } else if self.highlight != APP {
             self.others_opened += 1;
@@ -561,6 +667,11 @@ impl Game {
                 self.disabled += 1;
                 self.off.push(a[1] as u32);
             }
+            0x6A8D_A5B5_0C5D_E432 => {
+                pending(2);
+                let action = a[1] as u32;
+                r[0] = (a[0] == 0 && !self.off.contains(&action) && self.controls_down().contains(&action)) as u64;
+            }
             0x11D6_124E_121B_891A => {
                 pending(2);
                 self.kept.push(a[1] as u32);
@@ -728,8 +839,10 @@ impl Game {
         self.frame += 1;
         let q = self.frame;
         self.turn_phone(q);
+        self.known_before = self.known;
         let touched = self.taps.last().is_some_and(|t| t.1);
-        let now = KEYS.with_borrow(|t| [t[self.back_key as usize], t[ENTER as usize]]);
+        let pad = GAME_PAD.get() | BUTTONS.get().unwrap_or(0);
+        let now = KEYS.with_borrow(|t| [t[self.back_key as usize] || pad & 0x2000 != 0, t[ENTER as usize] || pad & 0x1000 != 0]);
         if now[0] && !self.before[0] && (!touched || self.manner.lowers == 2) {
             self.back_at.push(q + 2);
         }
@@ -743,15 +856,16 @@ impl Game {
         if self.open_at.contains(&q) {
             self.phone_accept();
         }
-        // The icon above BitVice is of an app the game does not let open.
-        let arrows = KEYS.with_borrow(|t| [t[TOP as usize], t[BOTTOM as usize]]);
+        // Four icons in a row: up and down go four, left and right one, and nothing goes around.
+        let arrows = KEYS.with_borrow(|t| std::array::from_fn(|i| t[[TOP, BOTTOM, LEFT, RIGHT][i] as usize] || pad & 1 << i != 0));
         let off = std::mem::take(&mut self.off);
         self.kept.clear();
         self.blocked = false;
-        for (i, action, icon) in [(0, 0x911C_B09E, FADED), (1, 0x4403_F97F, APP)] {
+        for (i, action, step) in [(0, 0x911C_B09E, -4), (1, 0x4403_F97F, 4), (2, 0xAD7F_CC5B, -1), (3, 0x65F9_EC5B, 1)] {
             let works = self.manner.arrows_leak || !off.contains(&action);
-            if self.phone && works && arrows[i] && !self.arrows[i] && self.highlight != icon {
-                self.move_to(icon);
+            let to = self.place_of(self.highlight) + step;
+            if self.phone && works && arrows[i] && !self.arrows[i] && (0..self.how_many_icons()).contains(&to) {
+                self.move_to(self.icon_in(to));
             }
         }
         self.arrows = arrows;
@@ -901,7 +1015,24 @@ extern "C" fn home_screen(ctx: *mut c_void, s: *mut HomeScreen) -> i32 {
         return 1;
     }
     (s.is_open, s.fills) = ((game.phone && !game.is_lost) as u32, game.fills);
-    (s.tile, s.slot) = if game.phone && game.known != 0 { (game.known, if game.known == APP { 14 } else { 10 }) } else { (0, -1) };
+    let known = if game.says_late { game.known_before } else { game.known };
+    (s.tile, s.slot) = if game.phone && known != 0 { (known, game.place_of(known)) } else { (0, -1) };
+    0
+}
+extern "C" fn icons_of_home(ctx: *mut c_void, g: *mut PhoneGrid) -> i32 {
+    let (g, game) = (unsafe { &mut *g }, j(ctx));
+    if g.size != 1560 {
+        game.errors.push(format!("grid of {} bytes", g.size));
+        return 1;
+    }
+    game.grids += 1;
+    if !game.phone || game.is_lost {
+        return 7;
+    }
+    g.count = game.how_many_icons() as u32;
+    for (i, t) in g.tiles[..g.count as usize].iter_mut().enumerate() {
+        t.app = game.icon_in(i as i32);
+    }
     0
 }
 extern "C" fn opened(ctx: *mut c_void, n: *mut i32) -> i32 { unsafe { *n = (j(ctx).phone && !j(ctx).is_lost) as i32 }; 0 }
@@ -916,6 +1047,10 @@ extern "C" fn app_poll(ctx: *mut c_void, who: u32, did_open: *mut u32) -> i32 {
 }
 extern "C" fn save_get(ctx: *mut c_void, name: *const i8, g: *mut u64, to: *mut u8, fits: u32, size: *mut u32, has: *mut i32) -> i32 {
     let game = j(ctx);
+    game.save_reads.push((game.frame, text(name)));
+    if game.read_in.insert((text(name), game.generation)) {
+        std::thread::sleep(std::time::Duration::from_millis(game.save_takes));
+    }
     let blank = Vec::new();
     let d = game.saves.get(&text(name)).unwrap_or(&blank);
     if d.len() > fits as usize {
@@ -1044,7 +1179,7 @@ fn ui_table(t: &mut UiTable) -> bool {
         (PHONE_SCREEN_RECT, glass as *const () as usize), (PHONE_APP_POLL, app_poll as *const () as usize), (SAVE_DATA_GET, save_get as *const () as usize),
         (SAVE_DATA_SET, save_set as *const () as usize), (TEXT_OVERRIDE, overrides_text as *const () as usize), (TEXT_CLEAR, restores_text as *const () as usize),
         (PHONE_SELECT_POLL, held_back as *const () as usize), (PICTURE_RGBA, image as *const () as usize), (PHONE_OVERLAY_SET, about as *const () as usize),
-        (PHONE_SCREEN_STATE, home_screen as *const () as usize),
+        (PHONE_SCREEN_STATE, home_screen as *const () as usize), (PHONE_GRID_SNAPSHOT, icons_of_home as *const () as usize),
         (PHONE_SELECT_WATCH, lock as *const () as usize), (PHONE_APP_DOT, point as *const () as usize),
         (MAP_SPRITE_ADD, map_figure as *const () as usize), (MAP_STYLE_ADD, map_style as *const () as usize), (TEXT_KEY, text_key as *const () as usize),
     ] {
@@ -1053,15 +1188,26 @@ fn ui_table(t: &mut UiTable) -> bool {
     true
 }
 fn memory(pos: u64, to: &mut [u8]) -> bool {
+    if !on_game_thread() {
+        wait_apart();
+        return APART.lock().unwrap().as_ref().is_some_and(|m| find(m, pos, to));
+    }
     let game = j(GAME.get() as *mut c_void);
     game.heavy_calls.push((game.frame, 0));
-    MEMORY.with_borrow(|m| m.iter().any(|(o, d)| {
-        let fits = pos >= *o && pos + to.len() as u64 <= o + d.len() as u64;
-        if fits {
-            to.copy_from_slice(&d[(pos - o) as usize..][..to.len()]);
-        }
-        fits
-    }))
+    MEMORY.with_borrow(|m| find(m, pos, to))
+}
+fn pad() -> Option<PadState> {
+    let plugged = |buttons| PadState { buttons, stick: [0; 2], real: true };
+    if !on_game_thread() {
+        wait_apart();
+        return PAD_APART.load(SeqCst).then(|| plugged(0));
+    }
+    let answer = BUTTONS.get().map(plugged);
+    if answer.is_none() {
+        let game = j(GAME.get() as *mut c_void);
+        game.no_pad.push(game.frame);
+    }
+    answer
 }
 
 /// The game and the mod together, with what a player would do.
@@ -1079,6 +1225,7 @@ const BOTTOM: u8 = 0x28;
 const TOP: u8 = 0x26;
 const TAB: u8 = 0x45;
 const RIGHT: u8 = 0x27;
+const LEFT: u8 = 0x25;
 const EXTRA: u8 = 0x46;
 const STREET: V3 = [0.0, 0.0, 30.0];
 /// In front of the computer shelf of Electric Boulevard and of ACPC.
@@ -1095,11 +1242,11 @@ impl Session {
         let mut game = Box::new(Game {
             frame: 0, player: None, heading: 0.4, interior: 0, minutes: 600, objects: vec![], incoming: vec![], next: 100, erased_count: vec![],
             wallet: 200_000, bank: 0, debits: vec![], no_buckme: false, bills: vec![], refuse_bill: false, refuse_objects: false, lag: 7, dots: vec![], icons: vec![], on_map: [0; 2], map_refuses: 0, images: HashMap::new(), contents: HashMap::new(),
-            worst_loose: 0, saves: HashMap::new(), failed_name: "", generation: 1, present: 0, phone: false, launched: false, app: 0,
-            highlight: APP, known: APP, selectable: true, fills: 0, others_opened: 0, off: vec![], kept: vec![], blocked: false, arrows: [false; 2],
+            worst_loose: 0, saves: HashMap::new(), save_reads: vec![], save_takes: 0, read_in: HashSet::new(), failed_name: "", generation: 1, present: 0, phone: false, launched: false, app: 0,
+            highlight: APP, known: APP, says_late: false, grids: 0, unlocked: 0, known_before: APP, selectable: true, fills: 0, others_opened: 0, off: vec![], kept: vec![], blocked: false, arrows: [false; 4],
             point: false, about: 0, locks: HashMap::new(), events: vec![], log_text: vec![], disabled: 0, errors: vec![],
-            manner: Style { no_object: false, model: PHONE_MODEL, lowers: 1, lock_leaks: false, lookup: 0, other_thing: false, arrives: 0, screen: MOD_SCREEN, in_3d: false, arrows_leak: false, late_notice: false },
-            opened_since: None, closed_at: None, is_lost: false, hidden_until: 0, screenless_until: 0, heavy_calls: vec![], sluggish: None,
+            manner: Style { no_object: false, model: PHONE_MODEL, lowers: 1, lock_leaks: false, lookup: 0, other_thing: false, arrives: 0, screen: MOD_SCREEN, in_3d: false, arrows_leak: false, families: 7, late_notice: false },
+            opened_since: None, closed_at: None, is_lost: false, hidden_until: 0, screenless_until: 0, heavy_calls: vec![], no_pad: vec![], sluggish: None,
             rooms: vec![(555, 0x6F88_FAD2_9161_0126, GARAGE, 11.0), (77, 0x7777, SHOP, 9.0), (88, 0x8888, ACPC, 9.0), (666, 0x6666, HOUSE, 8.0), (321, 0x3210, FORBIDDEN, 8.0)],
             hand: None, order: 0, draws: vec![], draws_before: vec![], target: 0, panel: None, in_panel: vec![], placed: 0, deliveries: 0,
             worst_deliveries: 0, all_deliveries: 0, other_images: 0, back_on_pad: 0, taps: vec![], in_front: true,
@@ -1109,6 +1256,7 @@ impl Session {
         GAME.set(&mut *game);
         KEYS.with_borrow_mut(|t| *t = [false; 256]);
         BUTTONS.set(None);
+        GAME_PAD.set(0);
         MEMORY.with_borrow_mut(|m| m.clear());
         let h = Box::new(Host {
             size: std::mem::size_of::<Host>() as u32, largest: 1, smallest: 10, ctx: &mut *game as *mut Game as *mut c_void,
@@ -1116,7 +1264,7 @@ impl Session {
         });
         let outside = Outside {
             key: |t| KEYS.with_borrow(|k| k[t as usize]),
-            pad: || BUTTONS.get().map(|b| (b, 0, 0)),
+            pad,
             letter: |t, shift, _| {
                 // Like the Brazilian keyboard: the tilde and the acute accent wait for the vowel.
                 let c = match t {
@@ -1172,6 +1320,13 @@ impl Session {
         self.frames(2);
         KEYS.with_borrow_mut(|k| k[t as usize] = false);
         self.frames(2);
+    }
+    /// A button of a pad that XInput does not know.
+    fn button(&mut self, b: u16) {
+        GAME_PAD.set(b);
+        self.frames(3);
+        GAME_PAD.set(0);
+        self.frames(3);
     }
     fn go(&mut self, pos: V3, interior: i32) {
         self.game.player = Some(pos);
@@ -2085,6 +2240,47 @@ fn the_log_says_which_function_stalled_the_frame() {
     p.correct();
 }
 
+/// Between two frames the game does its own work, and that time belongs to no part of the mod.
+#[test]
+fn the_time_between_frames_is_not_a_part_of_the_mod() {
+    let mut p = in_garage(|_| {});
+    p.game.sluggish = Some((CREATE, 15));
+    p.place_here();
+    let before = p.log_text("slow frame");
+    for _ in 0..60 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        p.frames(1);
+        if p.log_text("slow frame") > before {
+            break;
+        }
+    }
+    assert!(p.log_text("slow frame") > before, "the slow function never ran");
+    assert_eq!(p.log_text("the slowest part, , took "), 0, "{:#?}", p.game.log_text);
+    p.correct();
+}
+
+/// VISE reads the file of the save again for each name first asked for after the load: some 10 ms each.
+#[test]
+fn a_name_of_the_save_per_frame_and_the_old_one_only_if_needed() {
+    let mut p = in_garage(|_| {});
+    p.seconds(6.0);
+    let now = p.game.saves.clone();
+    for (name, asked) in [("bitvice", 1), ("farol_mineracao", 2)] {
+        let mut p = Session::new();
+        p.game.saves = [(name.to_string(), now["bitvice"].clone())].into();
+        p.game.save_takes = 12;
+        p.go(GARAGE, 555);
+        p.seconds(3.0);
+        assert_eq!(p.e().rigs.len(), 1, "{name}");
+        let first: Vec<_> = p.game.save_reads.iter().scan(HashSet::new(), |seen, r| Some(seen.insert(&r.1).then_some(r.0))).flatten().collect();
+        assert_eq!(first.len(), asked, "{name}: {:?}", p.game.save_reads);
+        assert!(first.iter().collect::<HashSet<_>>().len() == asked, "{name}: the two in the same frame");
+        // The log says which part of the mod it was, though no function of the game took long.
+        assert_eq!(p.log_text("the slowest part, the save, took "), asked, "{:#?}", p.game.log_text);
+        p.correct();
+    }
+}
+
 #[test]
 fn props_leave_when_far_and_return_when_near() {
     let mut p = Session::new();
@@ -2220,6 +2416,101 @@ fn the_keys_the_player_saved_are_used() {
     p.correct();
 }
 
+/// A session with the slow questions to Windows on a thread of their own, as in the real game.
+fn apart(saved_keys: &[(u32, u32, u8)]) -> Session {
+    let p = Session::new();
+    (PAD_APART.store(false, SeqCst), WAIT_APART.store(false, SeqCst));
+    change_apart(saved_keys);
+    p
+}
+fn change_apart(saved_keys: &[(u32, u32, u8)]) {
+    save_keys(saved_keys);
+    *APART.lock().unwrap() = Some(MEMORY.with_borrow(|m| m.clone()));
+}
+/// The other thread runs on the PC's clock, not on the fake game's.
+fn until(p: &mut Session, what: &str, is_it: impl Fn(&Session) -> bool) {
+    for _ in 0..600 {
+        p.frames(1);
+        if is_it(p) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("{what}: {:#?}", p.game.log_text);
+}
+
+/// Reading the memory of the game and asking for a pad that does not exist took up to 17 ms of a frame.
+#[test]
+fn no_frame_waits_for_the_saved_keys_or_for_a_missing_pad() {
+    let _alone = ONE_APART.lock().unwrap_or_else(|e| e.into_inner());
+    let mut p = apart(&[(0x3085_88E6, 0xA2, 1), (0x43DB_F61F, 0x45, 1)]);
+    assert!(p.m.work_apart());
+    p.go(GARAGE, 555);
+    // Known since the save came in, without any menu open.
+    until(&mut p, "the keys did not arrive", |p| p.log_text("player's keys: accept=45 back=A2") == 1);
+    // While the other thread waits, the game goes on: the phone opens, the app opens and closes, the phone goes away.
+    WAIT_APART.store(true, SeqCst);
+    p.seconds(31.0);
+    p.open_on_phone();
+    p.seconds(3.0);
+    p.key(0xA2);
+    p.seconds(1.0);
+    assert_eq!(p.m.screen(), None);
+    p.put_phone_away();
+    p.seconds(4.0);
+    WAIT_APART.store(false, SeqCst);
+    p.open_on_phone();
+    p.seconds(3.0);
+    assert!(p.game.heavy_calls.iter().all(|c| c.1 != 0) && p.game.no_pad.is_empty(), "{:?}", p.game.no_pad);
+    // A pad plugged in is noticed, and from there on it is read in the frame, where the answer is quick.
+    PAD_APART.store(true, SeqCst);
+    BUTTONS.set(Some(0));
+    p.seconds(2.5);
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        p.frames(1);
+    }
+    BUTTONS.set(Some(B));
+    p.frames(3);
+    BUTTONS.set(Some(0));
+    p.seconds(1.0);
+    assert_eq!((p.m.pad(), p.m.screen()), (Some(Pad::Xbox), None), "{:#?}", p.game.log_text);
+    // Unplugged, one frame notices and the others do not wait.
+    (PAD_APART.store(false, SeqCst), BUTTONS.set(None));
+    p.seconds(6.0);
+    assert!(p.game.no_pad.len() <= 1, "{:?}", p.game.no_pad);
+    p.put_phone_away();
+    p.correct();
+}
+
+/// The player changed a key, and the answer comes with the menu already open and that key still down from before.
+#[test]
+fn a_key_that_arrives_with_the_menu_open_does_not_press_anything() {
+    let _alone = ONE_APART.lock().unwrap_or_else(|e| e.into_inner());
+    const G: u8 = 0x47;
+    let mut p = apart(&[(0x43DB_F61F, 0x45, 1)]);
+    assert!(p.m.work_apart());
+    p.go(SHOP, 77);
+    until(&mut p, "the keys did not arrive", |p| p.log_text("player's keys: accept=45") == 1);
+    p.seconds(31.0);
+    change_apart(&[(0x43DB_F61F, G as u32, 1)]);
+    WAIT_APART.store(true, SeqCst);
+    KEYS.with_borrow_mut(|k| k[G as usize] = true);
+    p.press_prompt("CARDS");
+    let shop = p.m.screen();
+    assert!(shop.is_some());
+    p.frames(5);
+    WAIT_APART.store(false, SeqCst);
+    until(&mut p, "the new key did not arrive", |p| p.log_text("player's keys: accept=47") == 1);
+    p.frames(10);
+    assert_eq!(p.m.screen(), shop, "the key was down before the menu knew it");
+    KEYS.with_borrow_mut(|k| k[G as usize] = false);
+    p.frames(3);
+    p.key(G);
+    assert_eq!(p.m.screen(), Some(Screen::ShopCards));
+    p.correct();
+}
+
 #[test]
 fn the_phone_opened_again_right_away_still_has_the_app() {
     const PHONE_KEY: u8 = 0x54;
@@ -2237,6 +2528,8 @@ fn the_phone_opened_again_right_away_still_has_the_app() {
     };
     let mut p = in_garage(|j| j.late_notice = true);
     save_keys(&[(PHONE, PHONE_KEY as u32, 1)]);
+    // The keys were read when the save came in, and it takes a while to read them again.
+    p.seconds(31.0);
     for by_pad in [false, true] {
         // A pad that has just been plugged in is noticed after a while.
         BUTTONS.set(by_pad.then_some(0));
@@ -2305,6 +2598,284 @@ fn by_pad() {
     p.correct();
 }
 
+const A: u16 = 0x1000;
+const B: u16 = 0x2000;
+const RB: u16 = 0x0200;
+const D_PAD: [u16; 4] = [1, 2, 4, 8];
+
+/// "I cannot go back to the phone's screen using the controller": the pad was one XInput does not know, the app kept the
+/// phone's Back to itself and never saw the button.
+#[test]
+fn back_to_the_phone_with_a_pad_only_the_game_reads() {
+    for families in 0..=7 {
+        let mut p = Session::new();
+        p.seconds(1.0);
+        p.build_up();
+        p.game.manner.families = families;
+        p.game.open_phone(APP);
+        p.seconds(1.0);
+        p.button(A);
+        assert_eq!(p.m.screen(), Some(Screen::Phone), "families {families}: A opens the app");
+        p.wait_for_symbol();
+        p.seconds(1.0);
+        p.button(B);
+        p.seconds(1.0);
+        assert_eq!((p.m.screen(), p.game.phone), (None, true), "families {families}: B gives the phone back");
+        assert_eq!(p.game.leftovers_on_icon(), [""; 0]);
+        // Each press is one step, although the pad, the game and VISE all tell about it.
+        p.button(A);
+        p.wait_for_symbol();
+        p.seconds(1.0);
+        if families != 0 {
+            p.button(D_PAD[1]);
+        }
+        p.button(A);
+        p.seconds(1.0);
+        let page = if families == 0 { Screen::PhoneCoins } else { Screen::PhoneRigs };
+        assert_eq!(p.m.screen(), Some(page), "families {families}");
+        p.button(B);
+        p.seconds(1.0);
+        assert_eq!(p.m.screen(), Some(Screen::Phone), "families {families}");
+        p.button(B);
+        p.seconds(1.0);
+        assert_eq!((p.m.screen(), p.game.phone), (None, true), "families {families}");
+        p.button(B);
+        p.seconds(1.0);
+        assert!(!p.game.phone, "families {families}: on the home screen, B puts the phone away");
+        p.correct();
+    }
+}
+
+/// Every screen from beginning to end without touching the keyboard, with a pad only the game reads and with one of XInput.
+#[test]
+fn everything_by_pad() {
+    for by_xinput in [false, true] {
+        let mut p = Session::new();
+        let button = |p: &mut Session, b: u16| {
+            if by_xinput {
+                BUTTONS.set(Some(b));
+                p.frames(3);
+                BUTTONS.set(Some(0));
+                p.frames(3);
+            } else {
+                p.button(b);
+            }
+        };
+        let row = |p: &mut Session, n: usize| {
+            (0..n).for_each(|_| button(p, D_PAD[1]));
+            button(p, A);
+            p.seconds(0.6);
+        };
+        BUTTONS.set(by_xinput.then_some(0));
+        p.seconds(1.0);
+        // The shop: two cards, a rig, the tab for selling, and back to the street.
+        p.go(SHOP, 77);
+        let dot = p.game.dots.iter().position(|b| b.text.contains("CARDS")).unwrap();
+        p.game.dots[dot].complete = true;
+        BUTTONS.set(by_xinput.then_some(A));
+        GAME_PAD.set(if by_xinput { 0 } else { A });
+        p.frames(3);
+        BUTTONS.set(by_xinput.then_some(0));
+        GAME_PAD.set(0);
+        p.frames(2);
+        p.game.dots.iter_mut().for_each(|b| b.complete = false);
+        assert_eq!(p.m.screen(), Some(Screen::Shop(0)), "the press of the prompt chooses nothing");
+        row(&mut p, 0);
+        assert_eq!((p.m.screen(), p.e().stored.len()), (Some(Screen::ShopCards), 0));
+        row(&mut p, 0);
+        row(&mut p, 0);
+        assert_eq!(p.e().stored.len(), 2);
+        button(&mut p, B);
+        row(&mut p, 1);
+        assert_eq!(p.m.screen(), Some(Screen::ShopRigs));
+        row(&mut p, 0);
+        assert_eq!(p.e().rigs.len(), 1);
+        button(&mut p, B);
+        button(&mut p, RB);
+        row(&mut p, 0);
+        assert_eq!(p.m.screen(), Some(Screen::ShopSell));
+        button(&mut p, B);
+        button(&mut p, B);
+        assert_eq!(p.m.screen(), None);
+        // The game gets its buttons back, and the phone only puts itself away in the player's hand.
+        p.seconds(1.0);
+        assert!(p.game.off.is_empty() && !p.game.blocked, "{by_xinput}: {:X?}", p.game.off);
+        // At home, the app places the rig, and the pad moves it.
+        p.go(GARAGE, 555);
+        p.game.open_phone(APP);
+        p.seconds(1.0);
+        button(&mut p, A);
+        p.wait_for_symbol();
+        row(&mut p, 1);
+        assert_eq!(p.m.screen(), Some(Screen::PhoneRigs));
+        row(&mut p, 0);
+        p.seconds(0.5);
+        assert!(p.m.is_moving() && !p.game.phone, "{by_xinput}: {:?}", p.m.screen());
+        for b in [D_PAD[0], RB, 0x4000, 0x8000, 0x8000] {
+            button(&mut p, b);
+        }
+        button(&mut p, A);
+        assert!(!p.m.is_moving());
+        let l = p.e().rigs[0].spot.unwrap();
+        // One step forward, one up, and one turn to the side of Y.
+        assert!((l.z - (GARAGE[2] - 1.0)).abs() < 1e-3 && (l.heading - (0.4 - 5f32.to_radians())).abs() < 1e-3, "{l:?}");
+        assert!(((l.x - GARAGE[0]).hypot(l.y - GARAGE[1]) - 1.35).abs() < 1e-3, "{l:?}");
+        p.seconds(3.0);
+        // The rig: fill the slots, look at one and leave.
+        p.press_prompt("RIG");
+        assert_eq!(p.m.screen(), Some(Screen::Rig(0)));
+        p.seconds(0.5);
+        button(&mut p, RB);
+        row(&mut p, 1);
+        assert_eq!(p.e().rigs[0].cards(), 2, "{by_xinput}: {:?}", p.m.message());
+        button(&mut p, B);
+        assert_eq!(p.m.screen(), None);
+        p.seconds(1.0);
+        // The name, on the keyboard of the app.
+        p.game.open_phone(APP);
+        p.seconds(1.0);
+        button(&mut p, A);
+        p.wait_for_symbol();
+        row(&mut p, 1);
+        row(&mut p, 0);
+        assert_eq!(p.m.screen(), Some(Screen::PhoneRig(0)));
+        row(&mut p, 2);
+        assert_eq!(p.m.screen(), Some(Screen::PhoneName(0)));
+        button(&mut p, A);
+        button(&mut p, D_PAD[3]);
+        button(&mut p, A);
+        assert_eq!(p.m.draft(), "Qw");
+        button(&mut p, B);
+        assert_eq!(p.m.screen(), Some(Screen::PhoneRig(0)), "B leaves the name as it was");
+        for wanted in [Some(Screen::PhoneRigs), Some(Screen::Phone), None] {
+            button(&mut p, B);
+            p.seconds(0.7);
+            assert_eq!((p.m.screen(), p.game.phone), (wanted, true));
+        }
+        button(&mut p, B);
+        p.seconds(1.0);
+        assert!(!p.game.phone);
+        assert_eq!(p.game.leftovers(), [""; 0]);
+        assert_eq!(p.log_text("heard from XInput"), if by_xinput { 8 } else { 0 }, "{:#?}", p.game.log_text);
+        p.correct();
+    }
+}
+
+/// Steam presses keys of the keyboard for the pad when the game was not opened by it: A is Enter, B is Esc, LB is Left Ctrl.
+#[test]
+fn a_program_that_presses_keys_for_the_pad() {
+    for by_xinput in [false, true] {
+        let mut p = Session::new();
+        save_keys(&[(0x3085_88E6, 0xA2, 1)]);
+        // For the game too, Left Ctrl is Back.
+        p.game.back_key = 0xA2;
+        BUTTONS.set(by_xinput.then_some(0));
+        p.seconds(1.0);
+        p.go(SHOP, 77);
+        p.press_prompt("CARDS");
+        p.seconds(0.5);
+        let both = |p: &mut Session, b: u16, key: u8| {
+            BUTTONS.set(by_xinput.then_some(b));
+            GAME_PAD.set(if by_xinput { 0 } else { b });
+            p.frames(1);
+            KEYS.with_borrow_mut(|k| k[key as usize] = true);
+            p.frames(15);
+            BUTTONS.set(by_xinput.then_some(0));
+            GAME_PAD.set(0);
+            p.frames(1);
+            KEYS.with_borrow_mut(|k| k[key as usize] = false);
+            p.seconds(0.5);
+        };
+        both(&mut p, A, ENTER);
+        assert_eq!((p.m.screen(), p.e().stored.len()), (Some(Screen::ShopCards), 0), "one press, one step");
+        both(&mut p, A, ENTER);
+        assert_eq!(p.e().stored.len(), 1);
+        both(&mut p, B, 0x1B);
+        assert_eq!(p.m.screen(), Some(Screen::Shop(0)), "{by_xinput}");
+        if by_xinput {
+            both(&mut p, RB, 0x12);
+            both(&mut p, 0x0100, 0xA2);
+            assert_eq!(p.m.screen(), Some(Screen::Shop(0)), "LB is the tab before, not Back");
+            both(&mut p, A, ENTER);
+            assert_eq!(p.m.screen(), Some(Screen::ShopCards));
+            both(&mut p, B, 0x1B);
+        }
+        both(&mut p, B, 0x1B);
+        assert_eq!(p.m.screen(), None, "{by_xinput}");
+        if by_xinput {
+            // On the phone, which hears that Left Ctrl as its own Back.
+            p.seconds(1.0);
+            p.open_on_phone();
+            p.seconds(1.0);
+            both(&mut p, 0x0100, 0xA2);
+            assert_eq!((p.m.screen(), p.game.phone), (Some(Screen::Phone), true), "LB does not close the app");
+            both(&mut p, B, 0x1B);
+            assert_eq!((p.m.screen(), p.game.phone), (None, true));
+        }
+        p.correct();
+    }
+}
+
+/// The drawings follow what is in the player's hands, also in the middle of a screen.
+#[test]
+fn from_the_keyboard_to_the_pad_and_back() {
+    let mut p = Session::new();
+    p.seconds(1.0);
+    p.go(SHOP, 77);
+    p.press_prompt("CARDS");
+    p.seconds(0.5);
+    assert_eq!(p.m.pad(), None);
+    // The wheel of the mouse: the list moves, the drawings stay.
+    p.button(D_PAD[1]);
+    assert_eq!(p.m.pad(), None);
+    p.button(RB);
+    assert_eq!(p.m.pad(), Some(Pad::PlayStation));
+    p.button(D_PAD[1]);
+    assert_eq!(p.m.pad(), Some(Pad::PlayStation));
+    // The keyboard reaches the game as if it were a pad: the drawings are the keys, always.
+    for t in [0x51, 0x45, TOP, BOTTOM] {
+        KEYS.with_borrow_mut(|k| k[t as usize] = true);
+        for _ in 0..20 {
+            p.frames(1);
+            assert_eq!(p.m.pad(), None, "{t:02X} down");
+        }
+        KEYS.with_borrow_mut(|k| k[t as usize] = false);
+        for _ in 0..20 {
+            p.frames(1);
+            assert_eq!(p.m.pad(), None, "{t:02X} up");
+        }
+    }
+    BUTTONS.set(Some(0));
+    p.seconds(9.0);
+    BUTTONS.set(Some(D_PAD[1]));
+    p.frames(2);
+    assert_eq!(p.m.pad(), Some(Pad::Xbox));
+    BUTTONS.set(Some(0));
+    p.seconds(0.5);
+    p.key(BACK);
+    assert_eq!((p.m.pad(), p.m.screen()), (None, None));
+    p.correct();
+}
+
+/// The game never lets go of one of its actions: the menu still opens, works and closes, and gives the controls back.
+#[test]
+fn an_action_the_game_never_lets_go_of() {
+    let mut p = Session::new();
+    p.seconds(1.0);
+    p.go(SHOP, 77);
+    GAME_PAD.set(D_PAD[0] | 0x8000);
+    p.press_prompt("CARDS");
+    p.key(ENTER);
+    p.seconds(0.5);
+    assert_eq!(p.m.screen(), Some(Screen::ShopCards));
+    p.key(BACK);
+    p.key(BACK);
+    p.seconds(1.0);
+    assert_eq!(p.m.screen(), None);
+    assert!(p.game.off.is_empty(), "{:X?}", p.game.off);
+    p.correct();
+}
+
 /// In the game of 26 December: the first opening worked, and after closing the app the icon did nothing anymore. VISE
 /// forgets which icon is highlighted, and without knowing it, it leaves Accept to the game.
 #[test]
@@ -2364,7 +2935,7 @@ fn accept_belongs_to_the_other_icons_and_to_the_rest_of_the_phone() {
     save_keys(&[(0xFBD7_B3E6, 0x52, 1)]);
     p.seconds(1.0);
     p.build_up();
-    const MAPS: u32 = 0xDE4C_1007;
+    const MAPS: u32 = OTHER + 5;
     p.game.open_phone(APP);
     p.seconds(0.5);
     assert_eq!(p.game.held(), [1, 0, 0], "on the icon, the opening is the mod's");
@@ -2431,6 +3002,278 @@ fn arrows_inside_the_app_leave_the_phone_where_it_was() {
     p.correct();
 }
 
+/// From the first icon of the home screen to BitVice's.
+const TO_THE_APP: [u8; 5] = [BOTTOM, BOTTOM, BOTTOM, RIGHT, RIGHT];
+
+/// VISE 1.1.0 can lose the home screen with the phone in the player's hand, about 1.2 s after it opens: the app opens and
+/// works all the same, by the keyboard and by a pad, wherever the highlight was by then.
+#[test]
+fn the_app_opens_with_the_home_screen_lost_by_vise() {
+    let mut p = Session::new();
+    p.seconds(1.0);
+    p.build_up();
+    for by_pad in [false, true] {
+        for known in 0..=TO_THE_APP.len() {
+            let what = format!("by pad {by_pad}, lost after {known} arrows");
+            let press = |p: &mut Session, t: u8| match [TOP, BOTTOM, LEFT, RIGHT].iter().position(|x| *x == t) {
+                _ if !by_pad => p.key(t),
+                Some(i) => p.button(1 << i),
+                None => p.button(if t == ENTER { 0x1000 } else { 0x2000 }),
+            };
+            let others = p.game.others_opened;
+            p.game.open_phone_anew();
+            p.seconds(0.5);
+            TO_THE_APP[..known].iter().for_each(|t| press(&mut p, *t));
+            p.game.is_lost = true;
+            p.seconds(0.5);
+            TO_THE_APP[known..].iter().for_each(|t| press(&mut p, *t));
+            assert_eq!(p.game.highlight, APP);
+            for n in 0..2 {
+                p.seconds(0.4);
+                press(&mut p, ENTER);
+                p.frames(3);
+                assert_eq!(p.m.screen(), Some(Screen::Phone), "{what}, opening {n}: {:#?}", p.game.log_text.iter().rev().take(9).collect::<Vec<_>>());
+                p.wait_for_symbol();
+                p.seconds(0.4);
+                // The arrows are of the app, and the highlight underneath stays.
+                press(&mut p, BOTTOM);
+                press(&mut p, ENTER);
+                p.seconds(0.4);
+                assert_eq!((p.m.screen(), p.game.highlight), (Some(Screen::PhoneRigs), APP), "{what}");
+                press(&mut p, BACK);
+                p.seconds(0.4);
+                press(&mut p, BACK);
+                p.seconds(1.0);
+                assert_eq!((p.m.screen(), p.game.phone), (None, true), "{what}: Back closes the app and not the phone");
+            }
+            press(&mut p, BACK);
+            p.seconds(1.0);
+            assert_eq!((p.game.phone, p.game.others_opened, p.game.leftovers()), (false, others, vec![]), "{what}");
+            p.seconds(4.0);
+            p.correct();
+        }
+    }
+}
+
+/// The question about the icons took up to 20 ms: it is asked once for each save, and again only when the icons are no longer
+/// the ones the mod knows.
+#[test]
+fn the_icons_are_asked_for_once_and_again_when_they_change() {
+    let mut p = in_garage(|_| {});
+    let open = |p: &mut Session| {
+        p.game.open_phone_anew();
+        p.seconds(0.5);
+    };
+    let close = |p: &mut Session| {
+        p.put_phone_away();
+        p.seconds(4.0);
+    };
+    for _ in 0..4 {
+        open(&mut p);
+        TO_THE_APP.iter().for_each(|t| p.key(*t));
+        close(&mut p);
+    }
+    assert_eq!(p.game.grids, 1);
+    // The story unlocks an app, and all the others move one place: the first arrow shows it.
+    p.game.unlocked = 1;
+    open(&mut p);
+    p.key(BOTTOM);
+    assert_eq!(p.game.grids, 2);
+    p.game.is_lost = true;
+    p.seconds(0.5);
+    [BOTTOM, BOTTOM, RIGHT, RIGHT, RIGHT].iter().for_each(|t| p.key(*t));
+    assert_eq!(p.game.highlight, APP);
+    p.key(ENTER);
+    p.frames(3);
+    assert_eq!(p.m.screen(), Some(Screen::Phone), "{:#?}", p.game.log_text);
+    p.wait_for_symbol();
+    close(&mut p);
+    // The highlight on an icon that is not in the answer does not make it ask over and over.
+    p.game.unlocked = 2;
+    open(&mut p);
+    p.key(BOTTOM);
+    p.game.unlocked = 3;
+    p.key(BOTTOM);
+    p.seconds(3.0);
+    assert_eq!(p.game.grids, 3);
+    close(&mut p);
+    // Another save has other apps.
+    p.game.generation = 2;
+    p.game.dots.clear();
+    p.seconds(3.0);
+    open(&mut p);
+    assert_eq!(p.game.grids, 4);
+    close(&mut p);
+    p.correct();
+}
+
+/// The arrow that VISE never got to tell about: the home screen was lost right after it.
+#[test]
+fn an_arrow_pressed_as_vise_loses_the_home_screen_counts() {
+    for last in 0..TO_THE_APP.len() {
+        let mut p = Session::new();
+        p.seconds(1.0);
+        p.build_up();
+        p.game.says_late = true;
+        p.game.open_phone_anew();
+        p.seconds(0.5);
+        TO_THE_APP[..last].iter().for_each(|t| p.key(*t));
+        KEYS.with_borrow_mut(|k| k[TO_THE_APP[last] as usize] = true);
+        p.frames(1);
+        p.game.is_lost = true;
+        p.frames(2);
+        KEYS.with_borrow_mut(|k| k[TO_THE_APP[last] as usize] = false);
+        p.frames(3);
+        TO_THE_APP[last + 1..].iter().for_each(|t| p.key(*t));
+        assert_eq!((p.game.highlight, p.game.held()), (APP, [1, 0, 0]), "arrow {last}: {:#?}", p.game.log_text);
+        p.key(ENTER);
+        p.frames(3);
+        assert_eq!(p.m.screen(), Some(Screen::Phone));
+        p.correct();
+    }
+}
+
+/// The app opened and closed with VISE knowing everything, and only then the home screen was lost.
+#[test]
+fn the_app_opens_again_after_vise_loses_the_home_screen() {
+    let mut p = Session::new();
+    p.seconds(1.0);
+    p.build_up();
+    p.game.open_phone_anew();
+    p.seconds(0.5);
+    TO_THE_APP.iter().for_each(|t| p.key(*t));
+    p.key(ENTER);
+    p.frames(3);
+    assert_eq!(p.m.screen(), Some(Screen::Phone));
+    p.wait_for_symbol();
+    p.key(BACK);
+    p.seconds(1.0);
+    assert_eq!(p.game.grids, 1, "once for all the openings of the phone, and it opened before to place the rig");
+    p.game.is_lost = true;
+    p.seconds(0.5);
+    p.key(ENTER);
+    p.frames(3);
+    assert_eq!(p.m.screen(), Some(Screen::Phone), "{:#?}", p.game.log_text);
+    p.wait_for_symbol();
+    // And lost with the app open: it stays, and Back still belongs to it.
+    p.game.is_lost = false;
+    p.seconds(1.0);
+    p.game.is_lost = true;
+    p.seconds(1.0);
+    assert_eq!((p.m.screen(), p.game.held()), (Some(Screen::Phone), [1; 3]));
+    // From there a rig goes into its box and out to another place: the phone goes away first, by the hand of the player.
+    p.page(1, Screen::PhoneRigs);
+    p.page(0, Screen::PhoneRig(0));
+    p.page(3, Screen::PhoneRigs);
+    p.seconds(0.5);
+    p.key(ENTER);
+    p.seconds(3.0);
+    assert!(p.m.is_moving() && !p.game.phone, "{:#?}", p.game.log_text);
+    p.key(BACK);
+    p.seconds(5.0);
+    assert_eq!(p.game.leftovers(), [""; 0]);
+    p.correct();
+}
+
+/// With the home screen lost, the other apps are still the game's, and what the mod is not sure of is not BitVice.
+#[test]
+fn with_the_home_screen_lost_the_other_icons_belong_to_the_game() {
+    let mut p = Session::new();
+    p.seconds(1.0);
+    p.build_up();
+    let begin = |p: &mut Session| {
+        p.game.phone = false;
+        p.seconds(5.0);
+        assert_eq!(p.game.leftovers(), [""; 0]);
+        p.game.open_phone_anew();
+        p.game.others_opened = 0;
+        p.seconds(0.5);
+    };
+    // The last opening ended on BitVice; this one begins on the first icon, and VISE never said so.
+    p.open_on_phone();
+    begin(&mut p);
+    p.game.is_lost = true;
+    p.seconds(0.5);
+    p.key(ENTER);
+    p.seconds(0.5);
+    assert_eq!((p.m.screen(), p.game.others_opened), (None, 1), "{:#?}", p.game.log_text);
+    // Another app is open now: the arrows are of that app.
+    TO_THE_APP.iter().for_each(|t| p.key(*t));
+    assert_eq!(p.game.held(), [0; 3]);
+    p.key(ENTER);
+    p.seconds(0.5);
+    assert_eq!(p.m.screen(), None);
+    // At the ends the highlight stays, and Right goes on to the next row.
+    begin(&mut p);
+    p.game.is_lost = true;
+    p.seconds(0.5);
+    [LEFT, TOP, RIGHT, RIGHT, RIGHT, RIGHT, BOTTOM, BOTTOM, BOTTOM, RIGHT, RIGHT].iter().for_each(|t| p.key(*t));
+    assert_eq!(p.game.highlight, APP);
+    p.key(ENTER);
+    p.frames(3);
+    assert_eq!((p.m.screen(), p.game.others_opened), (Some(Screen::Phone), 0));
+    p.wait_for_symbol();
+    // An arrow held down may walk more than one icon in the game: from there on the mod does not guess.
+    begin(&mut p);
+    p.game.is_lost = true;
+    p.seconds(0.5);
+    [BOTTOM, BOTTOM, RIGHT, RIGHT].iter().for_each(|t| p.key(*t));
+    KEYS.with_borrow_mut(|k| k[BOTTOM as usize] = true);
+    p.seconds(0.8);
+    KEYS.with_borrow_mut(|k| k[BOTTOM as usize] = false);
+    p.seconds(0.3);
+    assert_eq!(p.game.held(), [0; 3]);
+    p.key(ENTER);
+    p.seconds(0.5);
+    assert_eq!(p.m.screen(), None);
+    // The next opening is as good as new.
+    begin(&mut p);
+    TO_THE_APP.iter().for_each(|t| p.key(*t));
+    p.key(ENTER);
+    p.frames(3);
+    assert_eq!(p.m.screen(), Some(Screen::Phone));
+    p.wait_for_symbol();
+    p.game.phone = false;
+    p.seconds(1.0);
+    assert_eq!((p.m.screen(), p.log_text("lost sight")), (None, 2), "a phone that went away was not lost: {:#?}", p.game.log_text);
+    p.correct();
+}
+
+/// With a window of the mod over the phone, the arrows are of the window: the highlight of the phone stays, and the mod
+/// still knows where it is when VISE does not.
+#[test]
+fn the_arrows_of_a_window_do_not_reach_the_phone_behind_it() {
+    for is_lost in [false, true] {
+        let mut p = Session::new();
+        p.seconds(1.0);
+        p.build_up();
+        p.go(SHOP, 77);
+        p.game.open_phone_anew();
+        p.seconds(0.5);
+        TO_THE_APP.iter().for_each(|t| p.key(*t));
+        p.game.is_lost = is_lost;
+        p.seconds(0.5);
+        p.game.dots.iter_mut().filter(|b| b.text.contains("CARDS")).for_each(|b| b.complete = true);
+        p.frames(3);
+        p.game.dots.iter_mut().for_each(|b| b.complete = false);
+        p.seconds(0.5);
+        assert!(p.m.screen().is_some_and(|s| !s.on_phone()), "{:?}", p.m.screen());
+        [RIGHT, TOP, LEFT, LEFT].iter().for_each(|t| p.key(*t));
+        p.key(BACK);
+        // The arrow right after Back is still of the window.
+        p.key(RIGHT);
+        p.seconds(1.0);
+        assert_eq!((p.m.screen(), p.game.highlight), (None, APP), "lost {is_lost}: {:#?}", p.game.log_text);
+    }
+}
+
+/// Nobody presses anything, on the keyboard or on any pad.
+fn let_go() {
+    KEYS.with_borrow_mut(|t| *t = [false; 256]);
+    GAME_PAD.set(0);
+    BUTTONS.set(BUTTONS.get().map(|_| 0));
+}
+
 /// A player in a hurry: presses everything, walks, switches saves and puts the phone away at any time.
 fn make_chaos(seed: u64, frames: usize, in_3d: bool) {
     let start = std::time::Instant::now();
@@ -2461,6 +3304,7 @@ fn make_chaos(seed: u64, frames: usize, in_3d: bool) {
     let mut paths = [0usize; 2];
     let mut on_street = 0;
     let keys = [ENTER, ENTER, ENTER, BACK, BOTTOM, TOP, TAB, 0x51, 0x25, 0x27, 0x20, 0x46, 0x41, 0xDE];
+    let buttons = [A, A, A, B, D_PAD[0], D_PAD[1], D_PAD[2], D_PAD[3], 0x0100, RB, 0x4000, 0x8000];
     for q in 0..frames {
         match chance(400) {
             0..=59 => {
@@ -2477,10 +3321,18 @@ fn make_chaos(seed: u64, frames: usize, in_3d: bool) {
                 }
             }
             69..=71 if p.game.phone => p.game.phone = false,
-            69..=71 => p.game.open_phone([APP, FADED][chance(2) as usize]),
+            69 => p.game.open_phone_anew(),
+            70 | 71 => p.game.open_phone([APP, FADED][chance(2) as usize]),
+            // A pad that only the game reads, one of XInput, and plugging it in or out.
+            310..=335 => GAME_PAD.set(GAME_PAD.get() ^ buttons[chance(buttons.len() as u64) as usize]),
+            336..=361 => BUTTONS.set(BUTTONS.get().map(|b| b ^ buttons[chance(buttons.len() as u64) as usize])),
+            362 => BUTTONS.set(BUTTONS.get().is_none().then_some(0)),
             // VISE forgets the highlighted icon, or another one gets the highlight.
             300..=302 => p.game.known = 0,
             303 | 304 => p.game.move_to([APP, FADED][chance(2) as usize]),
+            // VISE loses the phone that is open. Seen in the game: with the app open the arrows never reach the phone, and
+            // nobody could follow the highlight if they did.
+            305 | 306 => p.game.is_lost = p.game.phone && !p.game.manner.arrows_leak,
             72..=80 => p.game.launched = p.game.phone,
             81..=120 => p.game.minutes += chance(90) as i64,
             121 if q % 7 == 0 => {
@@ -2503,7 +3355,7 @@ fn make_chaos(seed: u64, frames: usize, in_3d: bool) {
                     no_object: rare(chance(5)), model: if rare(chance(5)) { 0xCE11 } else { PHONE_MODEL },
                     lowers: chance(5) as u8, lock_leaks: rare(chance(4)),
                     lookup: chance(4) as usize, other_thing: rare(chance(2)), arrives: [0, 0, 9, 40, 60][chance(5) as usize], screen: MOD_SCREEN,
-                    arrows_leak: rare(chance(4)), late_notice: rare(chance(3)),
+                    arrows_leak: rare(chance(4)), families: chance(8) as u8, late_notice: rare(chance(3)),
                 };
             }
             140 => p.game.in_front = chance(4) != 0,
@@ -2511,7 +3363,7 @@ fn make_chaos(seed: u64, frames: usize, in_3d: bool) {
             141 => p.game.other_images = [0, 50, 55, 63][chance(4) as usize],
             // On purpose: place a boxed rig from the phone, and drop everything at any point along the way.
             142..=147 if p.m.screen().is_none() && !p.m.is_moving() && !p.m.is_lowering() && p.m.state().is_some() => {
-                KEYS.with_borrow_mut(|t| *t = [false; 256]);
+                let_go();
                 p.game.dots.iter_mut().for_each(|b| b.complete = false);
                 p.put_phone_away();
                 p.game.in_front = true;
@@ -2534,7 +3386,7 @@ fn make_chaos(seed: u64, frames: usize, in_3d: bool) {
             }
             // On purpose: some faulty cards for the shop's repair, and the rest of the mess inside it.
             154 | 155 if p.m.screen().is_none() && !p.m.is_moving() && !p.m.is_lowering() && p.m.state().is_some() => {
-                KEYS.with_borrow_mut(|t| *t = [false; 256]);
+                let_go();
                 p.game.dots.iter_mut().for_each(|b| b.complete = false);
                 p.put_phone_away();
                 p.game.in_front = true;
@@ -2551,7 +3403,7 @@ fn make_chaos(seed: u64, frames: usize, in_3d: bool) {
             }
             // On purpose: the page of the name, a few letters, and the rest of the mess with it open.
             150..=153 if p.m.screen().is_none() && !p.m.is_moving() && !p.m.is_lowering() && p.m.state().is_some() => {
-                KEYS.with_borrow_mut(|t| *t = [false; 256]);
+                let_go();
                 p.game.dots.iter_mut().for_each(|b| b.complete = false);
                 p.put_phone_away();
                 p.game.in_front = true;
@@ -2572,7 +3424,7 @@ fn make_chaos(seed: u64, frames: usize, in_3d: bool) {
             }
             126..=128 if p.m.screen().is_none() && !p.m.is_moving() && p.m.state().is_some() => {
                 // On purpose: the nearest rig changes place, or goes back to its box.
-                KEYS.with_borrow_mut(|t| *t = [false; 256]);
+                let_go();
                 p.game.dots.iter_mut().for_each(|b| b.complete = false);
                 p.go(GARAGE, 555);
                 if p.m.screen().is_none() && p.game.dots.iter().any(|b| b.text.contains("RIG")) {
@@ -2617,7 +3469,7 @@ fn make_chaos(seed: u64, frames: usize, in_3d: bool) {
     assert!(seen[3] > 0 && seen[5] > 0, "seed {seed}: did not go through everything {seen:?}");
     println!("seed {seed}: frames in the shop, rig, phone, moving, props, putting away, writing, cards in repair and with trouble {seen:?}; glass {paths:?}; {} deleted; {:.1} s", p.game.erased_count.len(), start.elapsed().as_secs_f32());
     // In the end, standing still in the garage, what is seen is exactly what is owned.
-    KEYS.with_borrow_mut(|t| *t = [false; 256]);
+    let_go();
     (p.game.refuse_bill, p.game.refuse_objects, p.game.phone, p.game.in_front) = (false, false, false, true);
     p.go(GARAGE, 555);
     if p.m.is_moving() || p.m.screen().is_some() {
@@ -2801,7 +3653,7 @@ fn the_app_shows_on_the_phone_glass_and_gives_it_back() {
     assert_eq!((p.m.screen(), p.game.phone), (None, true));
     assert_eq!(p.game.leftovers_on_icon(), [""; 0]);
     assert!(p.game.panel.is_none(), "the mod's screen leaves the game");
-    assert_eq!(p.log_text("BitVice closed: 2 Back from the player, Some(1)"), 1, "{:#?}", p.game.log_text);
+    assert_eq!(p.log_text("BitVice closed: 2 Back from the player, 1 taken"), 1, "{:#?}", p.game.log_text);
     // Without the app, Back belongs to the phone again.
     p.key(BACK);
     p.seconds(0.5);

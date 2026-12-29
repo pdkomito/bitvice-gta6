@@ -63,7 +63,12 @@ fn main() {
         left: Hint::Key(0x25), right: Hint::Key(0x27),
     };
     let pad = Hints {
-        accept: Hint::Pad("A"), back: Hint::Pad("B"), tab_left: Hint::Pad("LB"), tab_right: Hint::Pad("RB"), ..keyboard
+        accept: Hint::Pad("A"), back: Hint::Pad("B"), tab_left: Hint::Pad("LB"), tab_right: Hint::Pad("RB"),
+        turn_left: Hint::Pad("X"), turn_right: Hint::Pad("Y"), ..keyboard
+    };
+    let playstation = Hints {
+        accept: Hint::Pad("cross"), back: Hint::Pad("circle"), tab_left: Hint::Pad("L1"), tab_right: Hint::Pad("R1"),
+        turn_left: Hint::Pad("square"), turn_right: Hint::Pad("triangle"), ..keyboard
     };
     // Without surprises: the scenes with trouble make their own.
     let mut e = State { bad_luck: 0.0, ..State::new(11) };
@@ -111,6 +116,7 @@ fn main() {
     let has_bought = Some(("Purchased", true));
     scene("shop", Screen::Shop(0), 0, &[], None, &keyboard, &mut e, rich);
     scene("shop-sell-tab", Screen::Shop(1), 1, &[], None, &pad, &mut e, rich);
+    scene("shop-playstation", Screen::Shop(0), 0, &[], None, &playstation, &mut e, rich);
     scene("shop-sell-tab-no-cards", Screen::Shop(1), 1, &[], None, &keyboard, &mut new, poor);
     scene("shop-rigs-row", Screen::Shop(1), 0, &[Down], None, &keyboard, &mut e, rich);
     scene("shop-cards", Screen::ShopCards, 0, &[Right], has_bought, &keyboard, &mut e, rich);
@@ -201,11 +207,13 @@ fn main() {
     scene("phone-coins-offline", Screen::PhoneCoins, 0, &[Up, Up], None, &keyboard, &mut new, poor);
     scene("phone-sell-new", Screen::PhoneSell(6), 0, &[], None, &keyboard, &mut new, poor);
 
-    let mut q = Frame::new(viewport.w as usize, viewport.h as usize, gray);
-    for c in paint_moving(&keyboard, viewport) {
-        q.put(&c.canvas.px, c.canvas.w, c.canvas.h, c.pos);
+    for (name, hints) in [("move", &keyboard), ("move-xbox", &pad), ("move-playstation", &playstation)] {
+        let mut q = Frame::new(viewport.w as usize, viewport.h as usize, gray);
+        for c in paint_moving(hints, viewport) {
+            q.put(&c.canvas.px, c.canvas.w, c.canvas.h, c.pos);
+        }
+        q.store_away(name);
     }
-    q.store_away("move");
     let mut q = Frame::new(864, 1536, [0.0; 3]);
     for c in paint_splash() {
         q.put(&c.canvas.px, c.canvas.w, c.canvas.h, [0.0, c.pos[1] * 1536.0, 864.0, c.pos[3] * 1536.0]);

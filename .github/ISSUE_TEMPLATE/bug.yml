@@ -12,9 +12,14 @@ body:
     id: versions
     attributes:
       label: Versions
-      placeholder: BitVice 0.5.1, VISE 1.1.0
+      placeholder: BitVice 0.5.2, VISE 1.1.0
     validations:
       required: true
+  - type: input
+    id: controls
+    attributes:
+      label: Keyboard or controller
+      placeholder: Which controller, and how it connects
   - type: textarea
     id: log
     attributes:

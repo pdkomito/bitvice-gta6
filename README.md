@@ -2,7 +2,7 @@
 
 ![BitVice: crypto mining inside GTA VI](docs/images/cover.jpg)
 
-![version 0.5.1](https://img.shields.io/badge/version-0.5.1-f7931a?style=for-the-badge)
+![version 0.5.2](https://img.shields.io/badge/version-0.5.2-f7931a?style=for-the-badge)
 ![GTA VI 1.0.2.1](https://img.shields.io/badge/GTA_VI-1.0.2.1-5b1a73?style=for-the-badge)
 ![VISE 1.0.0 or newer](https://img.shields.io/badge/VISE-1.0.0%2B-5b1a73?style=for-the-badge)
 ![13 languages](https://img.shields.io/badge/languages-13-5b1a73?style=for-the-badge)
@@ -14,7 +14,7 @@
 
 Buy graphics cards, set up mining rigs at home and mine crypto in story mode. You look after the power, the heat and the cards that burn out, and trade seven coins in an app inside the in-game phone, at prices that follow the real market.
 
-![A rig in a house, with its icon on the minimap; the game is in Portuguese](docs/images/in-game.jpg)
+![A mining rig running in a garage, with its graphics cards inside](docs/images/in-game.jpg)
 
 ## What it does
 
@@ -27,7 +27,9 @@ Buy graphics cards, set up mining rigs at home and mine crypto in story mode. Yo
 - **Real trouble**: tripped breakers, outages, heat, wear and burned cards, repaired at the store.
 - **Everything lives in your save.** Load an older save and the mining goes back with it.
 
-It uses the keys you set in the game, and works with a controller.
+![BitVice on the in-game phone: the home page, Bitcoin with its chart, and a rig](docs/images/app-in-game.jpg)
+
+It works with the keyboard, using the keys you set in the game, and with a controller, Xbox or PlayStation. The buttons on screen follow the one in your hands.
 
 ### In your language
 
@@ -47,12 +49,12 @@ Offline story mode only.
 ## Install
 
 1. **Close the game** and back up your save folder.
-2. Download `BitVice-0.5.1.zip` from [Releases](https://github.com/pdkomito/bitvice-gta6/releases/latest).
+2. Download `BitVice-0.5.2.zip` from [Releases](https://github.com/pdkomito/bitvice-gta6/releases/latest).
 3. Open your VISE folder, the one with `vise_core.dll`.
 4. Extract the ZIP there and let it merge the `plugins` and `mods` folders. You should have `plugins/bitvice.asi` and eight `bitvice_card_*` files in `mods/stream/addon`.
 5. Start the game and load a save.
 
-**Did it work?** `vise.log`, in the same folder, has the line `bitvice: version 0.5.1 loaded`, and the BitVice app is on the phone.
+**Did it work?** `vise.log`, in the same folder, has the line `bitvice: version 0.5.2 loaded`, and the BitVice app is on the phone.
 
 Coming from 0.4.1? Read [Update and remove](#update-and-remove) first.
 
@@ -137,6 +139,7 @@ BitVice shows the local power before you place a rig. Rigs in the same home shar
 - Outages stop the mining, but street lights stay on.
 - The mod does not check who owns a home: any house, apartment or garage works.
 - In Korean, Japanese and Chinese, rig names are typed in Latin letters.
+- The controller was tested with simulated input, not with a physical one yet. If a button does nothing, [open an issue](https://github.com/pdkomito/bitvice-gta6/issues/new/choose) and attach `vise.log`: it says where each button was heard from.
 
 ## Not working?
 

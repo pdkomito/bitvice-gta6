@@ -5,6 +5,7 @@ pub mod pocket;
 pub mod phone;
 pub mod controls;
 pub mod typing;
+pub mod thread;
 pub mod web;
 pub mod icons;
 pub mod window;
@@ -78,6 +79,9 @@ pub unsafe extern "C" fn vise_plugin_init(h: *const Host, f: *mut PluginInfo) ->
     }
     let mut m = Mod::new(p);
     m.web.download = Some(web::download);
+    if !m.work_apart() {
+        m.bridge().log_line("Windows did not give a thread: the keys and the pad are read in the frame");
+    }
     if let Ok(mut keeps) = MOD.lock() {
         *keeps = Some((m, handle));
     }

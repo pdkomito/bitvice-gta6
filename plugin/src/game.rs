@@ -2,7 +2,7 @@
 
 use crate::prompts::{distance, Target, Prompts, Wanted};
 use crate::pocket::{Opened, Pocket};
-use crate::phone::{HomeIcon, Lowering, Locks, Reopening};
+use crate::phone::{Forgotten, HomeIcon, Lowering, Locks, Reopening};
 use crate::controls::{ARROWS, DISABLE, LETTERS, PHONE};
 use crate::typing::Typing;
 use crate::icons::Icons;
@@ -10,10 +10,11 @@ use crate::shops::Shops;
 use crate::places::Interior;
 use crate::map::Map;
 use crate::props::{card_props, until, of_rig, of_button, Props, CARDS, SERVER};
-use crate::bridge::{mm3_64, Id, Image, Bridge, Save, DELIVERY, V3};
-use crate::keys::{menu_actions, Key, Keys, COUNT};
+use crate::bridge::{mm3_64, Id, Image, Bridge, Save, DELIVERY, ICONS, LINE, V3};
+use crate::keys::{menu_actions, Key, Keys, COUNT, Pad};
 use crate::language::Language;
 use crate::screen::{Scene, Display};
+use crate::thread::Worker;
 use crate::web::Web;
 use crate::glass::{in_hand, Route, Glass};
 use bitvice_core::districts::district;
@@ -91,6 +92,8 @@ pub struct Mod {
     menu: Menu,
     state: Option<State>,
     generation: Option<u64>,
+    /// The load in which the new name of the save was empty, and when: the old one is asked for after it.
+    old_name: Option<(u64, f64)>,
     saved: String,
     save_at: f64,
     clock: Option<i64>,
@@ -108,6 +111,7 @@ pub struct Mod {
     splash: Option<(f64, Option<f64>)>,
     locks: Locks,
     reopening: Reopening,
+    forgotten: Forgotten,
     /// The app's icon on the phone's home screen.
     home: HomeIcon,
     glass: Glass,
@@ -170,6 +174,7 @@ impl Mod {
             menu: Menu::default(),
             state: None,
             generation: None,
+            old_name: None,
             saved: String::new(),
             save_at: 0.0,
             clock: None,
@@ -184,6 +189,7 @@ impl Mod {
             splash: None,
             locks: Locks::default(),
             reopening: Reopening::default(),
+            forgotten: Forgotten::default(),
             home: HomeIcon::default(),
             glass: Glass::default(),
             lowering: None,
@@ -212,6 +218,11 @@ impl Mod {
         }
     }
 
+    /// From here on the slow questions to Windows go to a thread of their own. False if there is none to be had.
+    pub fn work_apart(&mut self) -> bool {
+        self.keys.worker = Worker::new();
+        self.keys.worker.is_some()
+    }
     pub fn state(&self) -> Option<&State> {
         self.state.as_ref()
     }
@@ -239,6 +250,10 @@ impl Mod {
     /// The name being written.
     pub fn draft(&self) -> &str {
         &self.menu.draft
+    }
+    /// The pad the drawings on the screen are for; empty for the keyboard.
+    pub fn pad(&self) -> Option<Pad> {
+        self.keys.pad
     }
     pub fn is_moving(&self) -> bool {
         self.moving.is_some()
@@ -276,15 +291,22 @@ impl Mod {
             return;
         }
         self.frame = frame;
+        // What passed since the last frame was the game, not a part of the mod.
+        self.p.slowest_part();
         lang::set(self.language.locale.clone());
         self.step_frame(dt.clamp(0.0, 1.0) as f32);
         let ms = start.elapsed().as_secs_f64() * 1000.0;
         self.cost = (self.cost.0 + ms, self.cost.1.max(ms), self.cost.2 + 1);
-        let g = self.p.spent.take();
+        let (g, (took, part)) = (self.p.spent.take(), self.p.slowest_part());
         if ms >= SLOW && self.slow_frames < SLOW_LINES {
             self.slow_frames += 1;
-            let which = if g.which == DELIVERY { "the delivery of an image".into() } else { format!("{:016X}", g.which) };
-            self.p.log_line(&format!("slow frame: {ms:.1} ms, {:.1} of them in {} calls; the largest, {which}, took {:.1} ms", g.ms, g.calls, g.largest));
+            let which = match g.which {
+                DELIVERY => "the delivery of an image".into(),
+                ICONS => "the question about the phone's icons".into(),
+                LINE => "a line in the log".into(),
+                function => format!("{function:016X}"),
+            };
+            self.p.log_line(&format!("slow frame: {ms:.1} ms; the slowest part, {part}, took {took:.1} ms; {:.1} ms in {} calls; the largest, {which}, took {:.1} ms", g.ms, g.calls, g.largest));
         }
         self.report();
     }
@@ -299,6 +321,8 @@ impl Mod {
 
     fn step_frame(&mut self, dt: f32) {
         let now = self.now;
+        self.p.part("the language");
+        self.keys.tend(&self.p);
         if Self::turn(now, &mut self.ui_due, 0.5) && self.p.has_ui() && self.p.first_time(3) {
             self.p.log_line("VISE screens ready");
         }
@@ -312,11 +336,14 @@ impl Mod {
         // noticing would be doubled.
         let places = Self::turn(now, &mut self.spots_due, 0.25);
         if places {
+            self.p.part("the save");
             self.check_save();
         }
+        self.p.part("the glass");
         self.locks.update(&self.p, now, self.is_releasing);
         self.glass.update(&self.p, now);
         let player = self.p.player_ped().and_then(|h| Some((h, self.p.pos(h)?)));
+        self.p.part("the map icons");
         if let Some((who, pos)) = player {
             if places {
                 self.tend_icons(who, pos);
@@ -327,11 +354,15 @@ impl Mod {
             self.drop_everything();
             return;
         };
+        self.p.part("the first use of a function");
         self.warm_up(pos);
+        self.p.part("the mining");
         self.pass_time();
+        self.p.part("the prices");
         if let Some(e) = &mut self.state {
             self.repaint |= self.web.tend(&self.p, now, &mut e.market);
         }
+        self.p.part("the payment");
         if let Some(before) = self.pocket.verify(&self.p, now) {
             self.state = Some(*before);
             self.bought = None;
@@ -340,11 +371,14 @@ impl Mod {
         }
         self.notify_purchase();
         let interior = self.p.interior_of(who);
+        self.p.part("the phone");
         self.tend_phone(who, pos);
         self.tend_lowering(who, pos, interior);
+        self.p.part("the texts of the map");
         if self.language.settled() {
             self.map.tend(&self.p, now);
         }
+        self.p.part("the prompts");
         if places {
             self.shops.measure(&self.p, now, pos, interior);
             let wanted = if self.idle() { self.prompts_here(pos) } else { Vec::new() };
@@ -360,6 +394,7 @@ impl Mod {
                 None => {}
             }
         }
+        self.p.part("the props");
         self.pick_up_outsiders(pos, interior);
         if now >= self.props_due {
             self.want_props(pos);
@@ -367,8 +402,11 @@ impl Mod {
                 self.props.tend(&self.p, now, interior, pos);
             }
         }
+        self.p.part("the buttons");
         self.handle_input(dt, who, pos, interior);
+        self.p.part("the drawing");
         self.draw();
+        self.p.part("the save");
         self.save_now();
     }
 
@@ -384,6 +422,8 @@ impl Mod {
             2 => drop(self.p.model_exists(m)),
             3 => drop(self.p.find_first(m, pos, 1.0)),
             4 => drop(self.p.create(m, OFF_MAP)),
+            // Known before any menu opens.
+            5 => self.keys.verify(&self.p, self.now),
             _ => return,
         }
         self.warmed += 1;
@@ -393,7 +433,7 @@ impl Mod {
     /// One per frame.
     fn look_for_card_models(&mut self) -> bool {
         let (seen, when) = self.in_3d;
-        if seen == CARDS.len() || self.now < when || self.warmed < 5 {
+        if seen == CARDS.len() || self.now < when || self.warmed < 6 {
             return false;
         }
         if self.p.model_exists(mm3_64(CARDS[seen])) {
@@ -411,23 +451,36 @@ impl Mod {
     // Save and time ----------------------------------------------------------------------------------------------------
 
     fn check_save(&mut self) {
-        // VISE only keeps what was asked for before the game loads: the two names are always asked.
-        let (mut data, mut old_data) = (Vec::new(), Vec::new());
-        let (new, old) = (self.p.save_read(SAVE_KEY, &mut data), self.p.save_read(OLD_SAVE_KEY, &mut old_data));
-        let (generation, has) = match (new, old) {
-            // The old name went unanswered: there may be a mining under it, so nothing starts over.
-            (Save::Outside, _) | (Save::Empty(_), Save::Outside) => return,
-            (Save::Empty(g), Save::NotRead(_)) | (Save::NotRead(g), _) => (g, None),
-            (Save::Empty(g), Save::Has(_)) => {
-                data = old_data;
-                (g, Some(true))
-            }
-            (Save::Empty(g), Save::Empty(_)) => (g, Some(false)),
-            (Save::Has(g), _) => (g, Some(true)),
-        };
+        let mut data = Vec::new();
+        let new = self.p.save_read(SAVE_KEY, &mut data);
+        let (Save::Empty(generation) | Save::Has(generation) | Save::NotRead(generation)) = new else { return };
         if self.generation == Some(generation) {
             return;
         }
+        let has = match new {
+            Save::Has(_) => Some(true),
+            Save::Empty(_) => {
+                // VISE reads the file of the save again for a name it was not asked for before the load, some 10 ms each:
+                // never two in the same frame, and the old one only when the new one has nothing.
+                let since = self.old_name.filter(|o| o.0 == generation).map(|o| o.1);
+                if since.is_none_or(|t| t == self.now) {
+                    self.old_name = Some((generation, self.now));
+                    return;
+                }
+                match self.p.save_read(OLD_SAVE_KEY, &mut data) {
+                    // It went unanswered: there may be a mining under it, so nothing starts over.
+                    Save::Outside => return,
+                    Save::NotRead(_) => None,
+                    Save::Has(_) => Some(true),
+                    Save::Empty(_) => Some(false),
+                }
+            }
+            _ => {
+                // Before 1.1.0 VISE only read what was asked for before the load: the next one needs both names.
+                self.p.save_read(OLD_SAVE_KEY, &mut Vec::new());
+                None
+            }
+        };
         self.generation = Some(generation);
         // Another game loaded: nothing from before counts anymore.
         self.close();
@@ -437,6 +490,7 @@ impl Mod {
         self.with_props = [false; 4];
         self.props_due = self.now + 2.0;
         self.pocket.forget();
+        self.forgotten.forget_icons();
         self.bought = None;
         self.clock = None;
         self.saved.clear();
@@ -613,8 +667,8 @@ impl Mod {
         if let Some(a) = self.app {
             self.p.app_on_screen(a, false);
         }
-        let held_back = self.locks.back_presses_held(&self.p);
-        self.p.log_line(&format!("BitVice closed: {} Back from the player, {held_back:?} taken from the phone by VISE", self.back_presses.0));
+        self.locks.presses_held(&self.p);
+        self.p.log_line(&format!("BitVice closed: {} Back from the player, {} taken from the phone by VISE", self.back_presses.0, self.locks.backs));
         self.locks.release_soon(self.now);
     }
 
@@ -710,7 +764,14 @@ impl Mod {
             }
         }
         let Some(a) = self.app else { return };
-        let is_open = self.p.phone_open();
+        let at_home = (self.idle() && !self.is_releasing && (self.p.phone_open() || self.forgotten.is_on())).then(|| {
+            let part = self.p.part("the buttons");
+            let down = self.keys.down(&self.p, self.now);
+            self.p.part(part);
+            down
+        });
+        self.forgotten.tend(&self.p, self.now, who, at_home, self.on_phone(), a);
+        let is_open = self.p.phone_open() || self.forgotten.is_on();
         let is_free = self.lowering.is_none() && self.moving.is_none();
         self.reopening.tend(&self.p, &mut self.keys, self.now, who, is_open, is_free);
         if !is_open {
@@ -726,7 +787,9 @@ impl Mod {
             return;
         }
         let was_highlighted = self.home.is_ours();
-        let is_highlighted = self.home.look(&self.p, self.p.home_screen().as_ref(), a);
+        // With the home screen lost, what VISE said last is old.
+        let screen = self.p.home_screen().filter(|_| !self.forgotten.is_on());
+        let is_highlighted = self.home.look(&self.p, screen.as_ref(), a) || self.forgotten.on_ours(a);
         if is_highlighted && !was_highlighted {
             self.keys.verify(&self.p, self.now);
         }
@@ -735,21 +798,25 @@ impl Mod {
         if self.locks.watch_icon(&self.p, is_highlighted && self.idle()) {
             opened_by = Some("the icon");
         }
-        if self.idle() && !self.is_releasing {
-            let down = self.keys.down(&self.p, self.now);
+        if let Some(down) = at_home {
             if self.home.is_pressed(down) && opened_by.is_none() && in_hand(&self.p, who) {
                 opened_by = Some("the key, with the icon forgotten by VISE");
             }
         }
+        if self.forgotten.is_pressed() {
+            opened_by = opened_by.or(Some("the key, with the home screen lost by VISE"));
+        }
         if let Some(way) = opened_by.filter(|_| self.idle()) {
             self.home.did_open();
             self.p.app_dot(a, false);
-            self.p.app_on_screen(a, true);
+            // It has nowhere to be on, for VISE.
+            if !self.forgotten.is_on() {
+                self.p.app_on_screen(a, true);
+            }
             self.phone = true;
             self.back_presses = (0, self.now);
             self.locks.hold(&self.p);
-            // What VISE counted before the app opened did not come from the player inside it.
-            self.locks.back_presses_held(&self.p);
+            self.locks.forget_presses(&self.p);
             self.glass.open(&self.p, self.now, who, pos);
             self.open(Screen::Phone, pos);
             self.splash = Some((self.now, None));
@@ -838,6 +905,12 @@ impl Mod {
         }
         let on_phone = self.on_phone();
         let is_writing = matches!(self.menu.screen(), Some(Screen::PhoneName(_)));
+        if is_writing && self.keys.typing.is_none() {
+            self.typing = Typing::default();
+        }
+        self.keys.typing = is_writing.then_some(self.typing.is_typing);
+        // Before the mod disables them: a disabled action no longer says that its button is down.
+        let mut presses = self.keys.update(&self.p, self.now);
         for a in DISABLE {
             // On the phone, its own button still works, except where it may be a letter of the name.
             if !on_phone || is_writing || a != PHONE {
@@ -847,7 +920,8 @@ impl Mod {
         if is_writing {
             LETTERS.iter().for_each(|a| self.p.disable_control(*a));
         }
-        if on_phone {
+        if on_phone || self.p.phone_open() || self.forgotten.is_on() {
+            // Also behind a window of the mod, and until the keys are let go of: the highlight of the home screen stays.
             ARROWS.iter().for_each(|a| self.p.disable_control(*a));
         }
         if self.is_full {
@@ -856,17 +930,20 @@ impl Mod {
             self.p.block_prompts();
             menu_actions().for_each(|a| self.p.only_for(a));
         }
-        if is_writing && self.keys.typing.is_none() {
-            self.typing = Typing::default();
-        }
-        self.keys.typing = is_writing.then_some(self.typing.is_typing);
-        let presses = self.keys.update(&self.p, self.now);
         if self.is_releasing {
             if self.keys.any_down() {
                 self.let_go_at = self.now + if self.is_full { LET_GO } else { 0.0 };
             }
             self.is_releasing = self.now < self.let_go_at;
             return;
+        }
+        if on_phone {
+            for (t, did_hear) in self.locks.presses_held(&self.p) {
+                if did_hear && self.keys.missed(t, self.now) {
+                    self.p.log_once(30 + t as u64, &format!("pad: {t:?} heard only by the phone"));
+                    presses[t as usize] = true;
+                }
+            }
         }
         let hints = self.keys.hints();
         if hints != self.hints {
@@ -939,11 +1016,11 @@ impl Mod {
                 self.close();
             }
             Some(Request::Place(_) | Request::Move(_)) if self.house_of(interior).is_none() => self.menu.say(t(HOME_ONLY), false),
-            Some(Request::Place(i) | Request::Move(i)) if self.p.phone_open() => {
+            Some(Request::Place(i) | Request::Move(i)) if self.p.phone_open() || self.forgotten.is_on() => {
                 self.close();
                 // Back has to reach the phone; the Accept the player is still holding must not.
                 self.locks.release_back(&self.p);
-                self.lowering = Some(Lowering::new(i, self.now));
+                self.lowering = Some(Lowering::new(i, self.now, self.forgotten.is_on()));
             }
             Some(Request::Place(i) | Request::Move(i)) => self.start_moving(i, who, pos, interior),
             Some(Request::Rebuild(_)) if self.menu.screen().is_none() => self.close(),
