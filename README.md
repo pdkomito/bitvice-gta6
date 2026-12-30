@@ -185,6 +185,7 @@ To look at the screens without the game: `cargo run --release -p bitvice-core --
 ## Credits and license
 
 - Made by [pdkomito](https://github.com/pdkomito). Code under the [MIT license](LICENSE).
+- LibertyCity: https://libertycity.net/user/pdk/
 - [VISE](https://github.com/letilav0/VISE) by letilav0: the loader and the tool that converts the 3D models (MIT). The cards' meshes are the mod's own; the files use the structure and material of a game prop.
 - Prices: Binance's public market data, under [its terms](https://github.com/binance/binance-public-data/blob/master/TERMS_AND_CONDITIONS.md) (CC BY-NC-SA 4.0), read by each player's copy and not included here. They only allow uses that make no money. Binance has no part in this mod and does not endorse it.
 - Fonts: Outfit, Barlow Condensed, Figtree, Passion One, Manrope, Sofia Sans Condensed and Noto Sans JP, KR, SC and TC (SIL Open Font License). Full texts in [`licenses/`](licenses).
