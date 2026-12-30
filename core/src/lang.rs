@@ -251,6 +251,36 @@ mod tests {
         }
     }
 
+    /// The notice of the phone shows two lines and cuts the rest. What the game drew tells its width: "placas. Instale em uma
+    /// da…" was whole in a line, in a letter close to the normal one of the menus.
+    #[test]
+    fn every_notice_fits_in_the_two_lines_of_the_phone() {
+        use crate::letter::{measure, wrap, Face::Normal};
+        let width = measure("placas. Instale em uma da…", 1.0, Normal, 0.0);
+        assert!(measure("Guardada com as outras placas.", 1.0, Normal, 0.0) > width);
+        let code = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../plugin/src/game.rs")).unwrap();
+        let notices: BTreeSet<&str> = code.lines().filter(|l| l.contains(".notify(")).flat_map(|l| l.split('"').skip(1).step_by(2)).filter(|s| s.contains(' ')).collect();
+        assert!(notices.len() > 14, "{notices:#?}");
+        let mut cut = Vec::new();
+        for lang in Lang::ALL {
+            let said = |english: &str| lang.texts().get(english).map_or(english.to_string(), |s| s.to_string());
+            let days = said("{n} day|{n} days").split('|').next_back().unwrap().replace("{n}", "3");
+            let rig = said("Rig {n}").replace("{n}", "4");
+            for english in &notices {
+                for form in said(english).split('|') {
+                    let text = [("rig", rig.as_str()), ("card", "Marlin Ti 24G"), ("shop", "Electric Boulevard"), ("district", "Little Havana"), ("hours", "12"), ("n", "12"), ("days", &days), ("value", "$1,250")]
+                        .iter()
+                        .fold(form.to_string(), |s, (mark, value)| s.replace(&format!("{{{mark}}}"), value));
+                    let rows = wrap(&text, 1.0, Normal, width);
+                    if rows.len() > 2 {
+                        cut.push(format!("{}: {}", lang.code(), rows.join(" / ")));
+                    }
+                }
+            }
+        }
+        assert!(cut.is_empty(), "{cut:#?}");
+    }
+
     #[test]
     fn numbers_choose_the_right_form() {
         let of = |lang: Lang| [0, 1, 2, 5, 11, 12, 21, 22].map(|n| lang.form(n));

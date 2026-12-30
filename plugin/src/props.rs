@@ -5,16 +5,25 @@
 //! until it is born, and then the prop leaves.
 
 use crate::prompts::distance;
-use crate::bridge::{mm3_64, Bridge, V3};
-use bitvice_core::economy::{Rig, Spot};
+use crate::bridge::{mm3_64, Bridge, Id, V3};
+use crate::shops::Shops;
+use bitvice_core::economy::{Card, Rig, Spot};
 use std::collections::HashMap;
+use std::f32::consts::FRAC_PI_2;
 
 pub const SERVER: &str = "prop_am_server_small_01a";
 pub const FAN: &str = "prop_am_fan_desk_02a";
 /// The models of the cards, which vise-vfs delivers to the game: they come ready in the release ZIP, in
 /// mods/stream/addon. The origin is the bottom tip; the front, the fans.
 pub const CARDS: [&str; 4] = ["bitvice_card_0", "bitvice_card_1", "bitvice_card_2", "bitvice_card_3"];
-const HEIGHT: f32 = 1.033;
+pub const HEIGHT: f32 = 1.033;
+/// Half the length of a card, and half its thickness.
+const HALF: f32 = 0.185;
+const THICK: f32 = 0.037;
+/// Lying on its back, with the fans up.
+const LYING: f32 = -FRAC_PI_2;
+/// Before these numbers in the keys come the rigs.
+const BENCH: usize = 8;
 /// From the center to the front face of the server.
 const FRONT: f32 = 0.298;
 
@@ -35,6 +44,7 @@ pub struct Prop {
     pub model: &'static str,
     pub pos: V3,
     pub heading: f32,
+    pub tilt: f32,
 }
 
 /// From the rig's place to the map: x to its right, y to its back.
@@ -45,7 +55,7 @@ pub fn on_map(l: Spot, x: f32, y: f32, z: f32) -> V3 {
 
 /// The props of a rig: more servers and fans as it grows.
 pub fn of_rig(i: usize, e: &Rig, l: Spot) -> Vec<Prop> {
-    let prop = |n: u8, model, x, y, z| Prop { key_hash: (i, n), model, pos: on_map(l, x, y, z), heading: l.heading };
+    let prop = |n: u8, model, x, y, z| Prop { key_hash: (i, n), model, pos: on_map(l, x, y, z), heading: l.heading, tilt: 0.0 };
     let mut v = vec![prop(0, SERVER, 0.0, 0.0, 0.0)];
     let mut header = HEIGHT;
     if e.cards() > 3 {
@@ -67,8 +77,22 @@ pub fn of_rig(i: usize, e: &Rig, l: Spot) -> Vec<Prop> {
 pub fn card_props(i: usize, e: &Rig, l: Spot) -> Vec<Prop> {
     e.slots.iter().flatten().enumerate().map(|(k, p)| {
         let (column, step_frame) = ((k % 3) as f32 - 1.0, (k / 3) as f32);
-        Prop { key_hash: (i, 10 + k as u8), model: CARDS[p.model as usize % CARDS.len()], pos: on_map(l, column * 0.155, -0.257, step_frame * HEIGHT + 0.085), heading: l.heading }
+        Prop { key_hash: (i, 10 + k as u8), model: CARDS[p.model as usize % CARDS.len()], pos: on_map(l, column * 0.155, -0.257, step_frame * HEIGHT + 0.085), heading: l.heading, tilt: 0.0 }
     }).collect()
+}
+
+/// The card at the back of a shop, while there is one, and the server that holds it where there is no table: that one
+/// stays, or it would vanish in front of whoever took the card.
+pub fn on_bench(shop: usize, card: Option<Card>, shops: &Shops) -> Vec<Prop> {
+    let ([x, y, z], heading) = shops.bench(shop);
+    // It turns around the tip it stands on, which goes half a card back.
+    let tip = on_map(Spot { x, y, z, heading }, 0.0, -HALF, THICK);
+    let mut v: Vec<Prop> = card.iter().map(|c| Prop { key_hash: bench_key(shop), model: CARDS[c.model as usize % CARDS.len()], pos: tip, heading, tilt: LYING }).collect();
+    v.extend(shops.bench_server(shop).map(|(pos, heading)| Prop { key_hash: (BENCH + shop, 1), model: SERVER, pos, heading, tilt: 0.0 }));
+    v
+}
+fn bench_key(shop: usize) -> (usize, u8) {
+    (BENCH + shop, 0)
 }
 
 /// Where the button of a rig goes. The game draws the text inside the world and hides it where something covers it:
@@ -121,6 +145,17 @@ pub struct Props {
 impl Props {
     pub fn is_blank(&self) -> bool {
         self.placed.is_empty() && self.erase.is_empty()
+    }
+    /// The card of this shop is where it can be seen.
+    pub fn on_bench(&self, shop: usize) -> bool {
+        self.placed.iter().any(|p| p.phase == Phase::Ready && p.wanted.key_hash == bench_key(shop))
+    }
+    /// The card of this shop goes to the player's hand: from here on it is not a prop anymore.
+    pub fn hand_over(&mut self, p: &Bridge, shop: usize) -> Option<Id> {
+        let i = self.placed.iter().position(|x| x.phase == Phase::Ready && x.wanted.key_hash == bench_key(shop))?;
+        let h = p.find_first(mm3_64(self.placed[i].wanted.model), self.placed[i].placed_at.0, NEAR)?;
+        self.placed.remove(i);
+        Some(h)
     }
     pub fn ready(&self) -> usize {
         self.placed.iter().filter(|p| p.phase == Phase::Ready).count()
@@ -248,7 +283,7 @@ impl Props {
                 Some(h) => {
                     x.placed_at = (if fits { x.wanted.pos } else { x.placed_at.0 }, x.wanted.heading);
                     p.set_position(h, x.placed_at.0);
-                    p.set_heading(h, x.placed_at.1);
+                    p.turn(h, x.placed_at.1, x.wanted.tilt);
                     p.freeze(h);
                     let inside = p.interior_of(h);
                     if interior != 0 && inside != interior {
@@ -272,7 +307,7 @@ impl Props {
             Phase::Ready if drift => match p.find_first(model, x.placed_at.0, NEAR) {
                 Some(h) => {
                     p.set_position(h, x.wanted.pos);
-                    p.set_heading(h, x.wanted.heading);
+                    p.turn(h, x.wanted.heading, x.wanted.tilt);
                     x.placed_at = (x.wanted.pos, x.wanted.heading);
                 }
                 None => {
@@ -316,7 +351,6 @@ pub fn until(l: Spot, p: V3) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bitvice_core::economy::Card;
 
     /// The button text fades where a prop covers it, and far from the rig it seems to belong to something else. The
     /// boxes are the ones of the game's models.

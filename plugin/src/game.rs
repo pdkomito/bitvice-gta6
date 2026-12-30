@@ -9,7 +9,7 @@ use crate::icons::Icons;
 use crate::shops::Shops;
 use crate::places::Interior;
 use crate::map::Map;
-use crate::props::{card_props, until, of_rig, of_button, Props, CARDS, SERVER};
+use crate::props::{card_props, on_bench, until, of_rig, of_button, Props, CARDS, SERVER};
 use crate::bridge::{mm3_64, Id, Image, Bridge, Save, DELIVERY, ICONS, LINE, V3};
 use crate::keys::{menu_actions, Key, Keys, COUNT, Pad};
 use crate::language::Language;
@@ -17,8 +17,9 @@ use crate::screen::{Scene, Display};
 use crate::thread::Worker;
 use crate::web::Web;
 use crate::glass::{in_hand, Route, Glass};
+use crate::gesture::Gesture;
 use bitvice_core::districts::district;
-use bitvice_core::economy::{Event, State, Spot, Status, MODELS};
+use bitvice_core::economy::{Card, Event, State, Spot, Status, MODELS};
 use bitvice_core::figures::app_icon;
 use bitvice_core::lang::{self, n, place, plural, t};
 use bitvice_core::market::{mined, BTC, LIST};
@@ -36,6 +37,11 @@ const OLD_SAVE_KEY: &str = "farol_mineracao";
 const PROPS_COME: f32 = 35.0;
 const PROPS_LEAVE: f32 = 42.0;
 const PROMPT: f32 = 12.0;
+/// The same for the card at the back of a shop, only for someone inside.
+const BENCH_COMES: f32 = 20.0;
+const BENCH_LEAVES: f32 = 25.0;
+/// From how far the card at the back of a shop can be taken: the game shows the key of any prompt from 1.7 m.
+const AT_HAND: f32 = 0.9;
 /// How far the rig shows on the minimap of someone inside the property: a large house has several interiors, one per
 /// floor or garage. And how many seconds the icon waits after the player leaves, so that it does not blink between one
 /// room and another.
@@ -86,6 +92,8 @@ pub struct Mod {
     home_until: f64,
     props: Props,
     with_props: [bool; 4],
+    with_bench: [bool; SHOPS.len()],
+    gesture: Gesture,
     /// How many of the card models the game has already shown it has, and when to ask again.
     in_3d: (usize, f64),
     shops: Shops,
@@ -169,6 +177,8 @@ impl Mod {
             home_until: 0.0,
             props: Props::default(),
             with_props: [false; 4],
+            with_bench: [false; SHOPS.len()],
+            gesture: Gesture::default(),
             in_3d: (0, 0.0),
             shops: Shops::default(),
             menu: Menu::default(),
@@ -366,6 +376,7 @@ impl Mod {
         if let Some(before) = self.pocket.verify(&self.p, now) {
             self.state = Some(*before);
             self.bought = None;
+            self.save_at = 0.0;
             self.menu.say(t("The payment did not go through. Nothing changed"), false);
             self.repaint = true;
         }
@@ -381,23 +392,32 @@ impl Mod {
         self.p.part("the prompts");
         if places {
             self.shops.measure(&self.p, now, pos, interior);
-            let wanted = if self.idle() { self.prompts_here(pos) } else { Vec::new() };
+            let wanted = if self.idle() && !self.gesture.is_on() { self.prompts_here(pos) } else { Vec::new() };
             self.prompts.sync(&self.p, now, wanted);
         }
-        if self.idle() {
+        if self.idle() && !self.gesture.is_on() {
             match self.prompts.pressed(&self.p) {
                 Some(Target::Shelf(i)) => {
                     self.p.log_line(&format!("shop open: {}; the player {:.1} m from the expected spot", SHOPS[i], distance(pos, self.shops.standing(i))));
                     self.open(Screen::Shop(i as u8), pos);
                 }
                 Some(Target::Rig(i)) => self.open(Screen::Rig(i), pos),
+                Some(Target::Bench(i)) => self.take_card(i, who, pos),
                 None => {}
             }
+        }
+        self.p.part("the gesture");
+        if places {
+            let near = (0..SHOPS.len()).any(|i| self.props.on_bench(i));
+            self.gesture.prepare(&self.p, near);
+        }
+        if let Some(card) = self.gesture.tend(&self.p, self.now, who, pos, |i| self.shops.bench(i).0, &mut self.props) {
+            self.notify_taken(card);
         }
         self.p.part("the props");
         self.pick_up_outsiders(pos, interior);
         if now >= self.props_due {
-            self.want_props(pos);
+            self.want_props(pos, interior);
             if !self.look_for_card_models() {
                 self.props.tend(&self.p, now, interior, pos);
             }
@@ -488,6 +508,8 @@ impl Mod {
         self.prompts.forget();
         self.props.want(self.now, Vec::new());
         self.with_props = [false; 4];
+        self.with_bench = [false; SHOPS.len()];
+        self.gesture.cut();
         self.props_due = self.now + 2.0;
         self.pocket.forget();
         self.forgotten.forget_icons();
@@ -507,7 +529,7 @@ impl Mod {
                 None => {
                     // It does not start over what it did not understand.
                     self.p.log_line(&format!("save {generation}: the mining data is no good ({} letters); the mod stays stopped", data.len()));
-                    self.p.notify(t("Mining stopped"), t("The mining data in this save could not be read."), 0);
+                    self.p.notify(t("Mining stopped"), t("The mining data of this save is unreadable."), 0);
                     None
                 }
             },
@@ -534,7 +556,7 @@ impl Mod {
         let Some(n) = self.bought.take() else { return };
         self.p.log_line(&format!("rig {n} purchased; notice sent to the phone"));
         let icon = self.icon.map_or(0, |i| i.key_hash);
-        self.p.notify("BitVice", &tf!("Rig {n} purchased. In a home or garage, open BitVice and choose Place here.", n = n), icon);
+        self.p.notify("BitVice", &tf!("Rig {n} is yours. Place it at home, in BitVice.", n = n), icon);
     }
 
     fn save_now(&mut self) {
@@ -570,15 +592,15 @@ impl Mod {
         let burned: Vec<(usize, u8)> = events.iter().filter_map(|a| if let Event::CardBurned { rig, model } = a { Some((*rig, *model)) } else { None }).collect();
         match burned[..] {
             [] => {}
-            [(i, m)] => self.p.notify(t("Card burned"), &tf!("{rig}: {card} stopped working. An electronics shop can repair it.", rig = e.name(i), card = MODELS[m as usize].name), icon),
-            _ => self.p.notify(t("Cards burned"), &plural("{n} card stopped working. An electronics shop can repair it.|{n} cards stopped working. An electronics shop can repair them.", burned.len()), icon),
+            [(i, m)] => self.p.notify(t("Card burned"), &tf!("{rig}: {card}. A shop can repair it.", rig = e.name(i), card = MODELS[m as usize].name), icon),
+            _ => self.p.notify(t("Cards burned"), &plural("{n} card. A shop can repair it.|{n} cards. A shop can repair them.", burned.len()), icon),
         }
         // Power that went out and came back in the same time step is no longer news; an outage still going on is.
         for a in &events {
             match *a {
                 Event::Blackout { district, hours } if e.blackout_left(district).is_some() => {
                     self.p.log_line(&format!("power outage: {district}, {hours} h"));
-                    self.p.notify(t("Power outage"), &tf!("{district} has no power. Expected back in {hours} h.", district = place(district), hours = hours), icon);
+                    self.p.notify(t("Power outage"), &tf!("{district} has no power. Back in {hours} h.", district = place(district), hours = hours), icon);
                 }
                 Event::PowerBack { district } if e.blackout_left(district).is_none() => {
                     self.p.log_line(&format!("power is back: {district}"));
@@ -588,7 +610,7 @@ impl Mod {
                 }
                 Event::Breaker { rig: i } if e.breaker_tripped(i) => {
                     self.p.log_line(&format!("breaker of rig {} tripped: {:.0} of {:.0} W", i + 1, e.wattage(i), e.limit(i)));
-                    self.p.notify(t("Breaker tripped"), &tf!("{rig}: too much load for the district. Remove cards and reset it at the rig.", rig = e.name(i)), icon);
+                    self.p.notify(t("Breaker tripped"), &tf!("{rig}: too much load. Remove cards and reset it.", rig = e.name(i)), icon);
                 }
                 _ => {}
             }
@@ -597,12 +619,12 @@ impl Mod {
         let at_shop = |shop: u8| place(SHOPS[shop as usize % SHOPS.len()]).trim_end_matches('.').to_string();
         match ready[..] {
             [] => {}
-            [(m, shop)] => self.p.notify(t("Repair done"), &tf!("{card} is waiting for you at {shop}.", card = MODELS[m as usize].name, shop = at_shop(shop)), icon),
-            [(_, shop), ..] if ready.iter().all(|p| p.1 == shop) => self.p.notify(t("Repair done"), &lang::fill(&plural("{n} card is waiting for you at {shop}.|{n} cards are waiting for you at {shop}.", ready.len()), &[("shop", &at_shop(shop))]), icon),
-            _ => self.p.notify(t("Repair done"), &plural("{n} card is waiting for you at the shops.|{n} cards are waiting for you at the shops.", ready.len()), icon),
+            [(m, shop)] => self.p.notify(t("Repair done"), &tf!("{card}: pick it up at {shop}.", card = MODELS[m as usize].name, shop = at_shop(shop)), icon),
+            [(_, shop), ..] if ready.iter().all(|p| p.1 == shop) => self.p.notify(t("Repair done"), &lang::fill(&plural("{n} card to pick up at {shop}.|{n} cards to pick up at {shop}.", ready.len()), &[("shop", &at_shop(shop))]), icon),
+            _ => self.p.notify(t("Repair done"), &plural("{n} card to pick up at the shops.|{n} cards to pick up at the shops.", ready.len()), icon),
         }
         if let Some(Event::PowerCut) = events.iter().rev().find(|a| matches!(a, Event::PowerCut)) {
-            self.p.notify(t("Power cut off"), t("The bill is overdue and the rigs stopped. Pay in BitVice."), icon);
+            self.p.notify(t("Power cut off"), t("The bill is overdue. Pay it in BitVice."), icon);
         } else if let Some(Event::BillClosed { value, days }) = events.iter().rev().find(|a| matches!(a, Event::BillClosed { .. })) {
             let days = plural("{n} day|{n} days", *days as usize);
             self.p.notify(t("Power bill"), &tf!("{value} to pay. Power cut in {days}.", value = dollars(*value), days = days), icon);
@@ -698,6 +720,13 @@ impl Mod {
                 v.push(Wanted { target: Target::Shelf(i), pos: spot, text: t("GRAPHICS CARDS").into() });
             }
         }
+        for (i, b) in self.state.iter().flat_map(|e| e.benches.iter().enumerate()) {
+            // Only with the card in sight, and within reach of the hand.
+            let ([x, y, z], _) = self.shops.bench(i);
+            if let Some(card) = b.card.filter(|_| self.props.on_bench(i) && distance([x, y, z], pos) < AT_HAND) {
+                v.push(Wanted { target: Target::Bench(i), pos: [x, y, z + 0.12], text: MODELS[card.model as usize].name.into() });
+            }
+        }
         for (i, s) in self.state.iter().flat_map(|e| e.rigs.iter().enumerate()) {
             if let Some(l) = s.spot.filter(|l| until(*l, pos) < PROMPT) {
                 let text = if s.name.is_empty() { tf!("MINING RIG {n}", n = i + 1) } else { s.name.to_uppercase() };
@@ -725,7 +754,27 @@ impl Mod {
         self.icons.sync(&self.p, self.now, &wanted);
     }
 
-    fn want_props(&mut self, pos: V3) {
+    /// The card at the back of a shop goes to the stored ones. What the game makes of the robbery is up to the game.
+    fn take_card(&mut self, shop: usize, who: Id, pos: V3) {
+        let Some(e) = &mut self.state else { return };
+        let Some(there) = e.benches[shop].card else { return };
+        let taken = e.take_from_bench(shop).is_some();
+        self.save_at = 0.0;
+        self.p.log_line(&format!("card at the back of {}: {}", SHOPS[shop], if taken { "taken" } else { "left there, with no room" }));
+        self.spots_due = 0.0;
+        if !taken {
+            self.p.notify(MODELS[there.model as usize].name, t("No room to store more cards"), self.icon.map_or(0, |i| i.key_hash));
+        } else if !self.gesture.start(&self.p, self.now, who, pos, shop, there, self.shops.bench(shop).0) {
+            self.notify_taken(there);
+        }
+    }
+
+    fn notify_taken(&mut self, card: Card) {
+        self.p.notify(MODELS[card.model as usize].name, t("Stored with your other cards."), self.icon.map_or(0, |i| i.key_hash));
+        self.spots_due = 0.0;
+    }
+
+    fn want_props(&mut self, pos: V3, interior: i32) {
         let Some(e) = &self.state else { return };
         let mut wanted = Vec::new();
         for (i, s) in e.rigs.iter().enumerate() {
@@ -741,6 +790,13 @@ impl Mod {
                 if moved.is_none() && self.in_3d.0 == CARDS.len() {
                     wanted.extend(card_props(i, s, l));
                 }
+            }
+        }
+        for (i, b) in e.benches.iter().enumerate() {
+            let reach = if self.with_bench[i] { BENCH_LEAVES } else { BENCH_COMES };
+            self.with_bench[i] = interior != 0 && self.in_3d.0 == CARDS.len() && distance(self.shops.bench(i).0, pos) < reach;
+            if self.with_bench[i] {
+                wanted.extend(on_bench(i, self.gesture.on_the_table(i).or(b.card), &self.shops));
             }
         }
         if !wanted.is_empty() || !self.props.is_blank() {
@@ -888,7 +944,7 @@ impl Mod {
             let Some((Interior { name, pos: [x, y, z] }, false)) = valid(its_interior) else { continue };
             (s.spot, s.on, s.tripped) = (None, false, false);
             self.p.log_line(&format!("rig {} taken back: interior {its_interior}, {name:016X} at {x:.1}, {y:.1}, {z:.1}, is neither home nor garage", i + 1));
-            self.p.notify("BitVice", &tf!("{rig} went back to its box. Homes and garages only.", rig = call), self.icon.map_or(0, |i| i.key_hash));
+            self.p.notify("BitVice", &tf!("{rig} is back in its box. Homes and garages only.", rig = call), self.icon.map_or(0, |i| i.key_hash));
             self.save_at = 0.0;
         }
     }
@@ -1176,6 +1232,7 @@ impl Mod {
             a.release(&self.p);
         }
         if in_tick {
+            self.gesture.drop_card(&self.p);
             self.prompts.remove_all(&self.p);
             self.icons.remove_every(&self.p);
             self.glass.release(&self.p);

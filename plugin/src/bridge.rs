@@ -321,6 +321,29 @@ fn id(c: [u64; 4]) -> Option<Id> {
 #[repr(C, align(16))]
 struct Aligned16([f32; 4]);
 
+/// How to play a clip, as `PLAY_ENTITY_SCRIPTED_ANIM` reads it.
+#[repr(C, align(16))]
+#[derive(Default)]
+struct ScriptedAnim {
+    header: u64,
+    set: u32,
+    clip: u32,
+    phase: f32,
+    rate: f32,
+    weight: f32,
+    filter: u32,
+    /// Seconds.
+    blend_in: f32,
+    blend_out: f32,
+    /// -1 is the whole clip.
+    lasts_ms: i32,
+    flags: [u32; 9],
+    /// -1 leaves it to `blend_in`.
+    blend_in_of_the_clip: f32,
+    rest: [u32; 15],
+}
+const _: () = assert!(std::mem::size_of::<ScriptedAnim>() == 0x90 && std::mem::offset_of!(ScriptedAnim, blend_in_of_the_clip) == 0x50);
+
 pub const WALLET: u32 = 0x96F2_DE61;
 /// What BuckMe has to spend. Read only: adding here puts the bucket out of step with the game's accounts, which then
 /// refuse BuckMe.
@@ -414,11 +437,21 @@ impl Bridge {
     pub fn set_heading(&self, h: Id, heading: f32) {
         self.invoke(0xBA3B_9AE4_30D4_63F9, a().id(h).f(heading));
     }
+    /// Lying objects tilt too, in radians: the heading alone would stand them up again.
+    pub fn turn(&self, h: Id, heading: f32, tilt: f32) {
+        if tilt == 0.0 {
+            return self.set_heading(h, heading);
+        }
+        self.invoke(0x0121_BBE1_6337_CEB2, a().id(h).v3([tilt, 0.0, heading]).i32(2).b(true));
+    }
     pub fn set_position(&self, h: Id, p: V3) {
         self.invoke(0x53E2_5C7A_DC65_CCAE, a().id(h).v3(p).b(false).b(false).b(false).f(0.0));
     }
     pub fn freeze(&self, h: Id) {
         self.invoke(0x294E_68AB_8261_0485, a().id(h).b(true));
+    }
+    pub fn unfreeze(&self, h: Id) {
+        self.invoke(0x294E_68AB_8261_0485, a().id(h).b(false));
     }
     pub fn interior_of(&self, h: Id) -> i32 {
         self.invoke(0xA89B_909E_4BE8_9767, a().id(h)).map_or(0, |c| c[0] as i32)
@@ -473,6 +506,35 @@ impl Bridge {
     pub fn erase(&self, h: Id) {
         let mut h = h;
         self.invoke(0x78DD_3D9C_6CE6_EBD9, a().pointer(&mut h));
+    }
+
+    // The player's gestures ----------------------------------------------------------------------------------------------
+
+    /// Asks for a set of animations. Once is enough: asked again and again, it never finishes loading.
+    pub fn ask_for_anims(&self, set: u32) {
+        self.invoke(0xCDE0_6B4B_579D_5D52, a().u32(set));
+    }
+    pub fn anims_ready(&self, set: u32) -> bool {
+        self.invoke(0xFF64_BF35_D800_9017, a().u32(set)).is_some_and(|c| c[0] as u8 != 0)
+    }
+    pub fn release_anims(&self, set: u32) {
+        self.invoke(0xAC5C_C2B9_B89C_EBAF, a().u32(set));
+    }
+    /// Plays a whole clip, once, on the whole body. Its set has to be loaded.
+    pub fn play(&self, h: Id, set: u32, clip: u32) {
+        let mut how = ScriptedAnim { set, clip, rate: 1.0, weight: 1.0, blend_in: 0.25, blend_out: 0.25, lasts_ms: -1, blend_in_of_the_clip: -1.0, ..ScriptedAnim::default() };
+        self.invoke(0xB818_030E_885E_113A, a().id(h).pointer(&mut how));
+    }
+    /// The number of a bone, which changes from one body to another.
+    pub fn bone(&self, h: Id, name: &str) -> Option<i32> {
+        self.invoke(0x41A5_51CE_C0BD_72F7, a().id(h).u32(joaat(name))).map(|c| c[0] as i32).filter(|n| *n >= 0)
+    }
+    /// Pins a thing to a bone of someone. The turn is in radians.
+    pub fn attach(&self, thing: Id, h: Id, bone: i32, offset: V3, turn: V3) {
+        self.invoke(0x54F8_6920_9464_42C7, a().id(thing).id(h).i32(bone).v3(offset).v3(turn).b(false).b(false).b(false).b(false).i32(2));
+    }
+    pub fn detach(&self, thing: Id) {
+        self.invoke(0x4071_352C_9B32_1629, a().id(thing).b(false).b(false));
     }
 
     // Prompts ----------------------------------------------------------------------------------------------------------

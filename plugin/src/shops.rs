@@ -3,6 +3,7 @@
 
 use crate::prompts::distance;
 use crate::bridge::{Bridge, V3};
+use crate::props::HEIGHT as SERVER_TOP;
 use bitvice_core::menu::SHOPS as NAMES;
 
 /// In the order of `menu::SHOPS`, which gives the name.
@@ -12,17 +13,32 @@ struct Shop {
     /// In the shop's axes: the computers, and where the player stands in front of them.
     shelf: V3,
     standing: [f32; 2],
+    bench: Bench,
+}
+
+/// The back of the shop, in its axes: the middle of the card, on the surface that holds it; the way it points; and,
+/// where no table has room for it, how the server under it is turned.
+struct Bench {
+    card: V3,
+    degrees: f32,
+    server: Option<f32>,
+}
+const fn table(x: f32, y: f32) -> Bench {
+    Bench { card: [x, y, 0.9], degrees: -90.0, server: None }
+}
+const fn server(x: f32, y: f32, card: f32, server: f32) -> Bench {
+    Bench { card: [x, y, SERVER_TOP], degrees: card, server: Some(server) }
 }
 
 const SHOPS: [Shop; NAMES.len()] = [
     // Electric Boulevard
-    Shop { origin: [-388.48273, 1567.2877, 2.108], degrees: 60.0, shelf: [-3.45, -5.5, 1.2], standing: [-2.7, -5.5] },
+    Shop { origin: [-388.48273, 1567.2877, 2.108], degrees: 60.0, shelf: [-3.45, -5.5, 1.2], standing: [-2.7, -5.5], bench: table(-0.075, 1.785) },
     // Super Friki Inc.
-    Shop { origin: [-1249.5043, 283.62613, -0.005625], degrees: 100.0, shelf: [2.05, 0.5, 1.25], standing: [1.5, 0.6] },
+    Shop { origin: [-1249.5043, 283.62613, -0.005625], degrees: 100.0, shelf: [2.05, 0.5, 1.25], standing: [1.5, 0.6], bench: server(0.42, 7.05, 0.0, 90.0) },
     // ACPC
-    Shop { origin: [1775.9073, 904.56116, 3.21324], degrees: 265.761, shelf: [-1.65, -0.17, 1.35], standing: [-0.9, -0.2] },
+    Shop { origin: [1775.9073, 904.56116, 3.21324], degrees: 265.761, shelf: [-1.65, -0.17, 1.35], standing: [-0.9, -0.2], bench: table(1.02, 4.825) },
     // Simply Sound
-    Shop { origin: [-857.406, 105.99223, 2.0], degrees: 0.0, shelf: [-3.95, -0.3, 1.2], standing: [-3.3, -0.3] },
+    Shop { origin: [-857.406, 105.99223, 2.0], degrees: 0.0, shelf: [-3.95, -0.3, 1.2], standing: [-3.3, -0.3], bench: server(1.75, 3.25, -90.0, 180.0) },
 ];
 
 #[derive(Clone, Copy)]
@@ -56,6 +72,17 @@ impl Shops {
     pub fn standing(&self, i: usize) -> V3 {
         let [x, y] = SHOPS[i].standing;
         self.0[i].on_map([x, y, 1.0])
+    }
+
+    /// The card at the back: its middle on the map, and its heading.
+    pub fn bench(&self, i: usize) -> (V3, f32) {
+        let b = &SHOPS[i].bench;
+        (self.0[i].on_map(b.card), self.0[i].heading + b.degrees.to_radians())
+    }
+    /// The server under it, if it needs one.
+    pub fn bench_server(&self, i: usize) -> Option<(V3, f32)> {
+        let b = &SHOPS[i].bench;
+        b.server.map(|degrees| (self.0[i].on_map([b.card[0], b.card[1], 0.0]), self.0[i].heading + degrees.to_radians()))
     }
 
     /// With the player inside a shop, measures its place and rotation once. True if something changed.

@@ -6,8 +6,9 @@ use crate::market::{mined, Quote, BTC, HARDEST, LIST, WEEK};
 
 pub const LIMIT: usize = 4096;
 /// Version 2 added the property and the name of the rigs; version 3, the breaker, the outages and the cards in repair;
-/// version 4, the other coins and their prices; version 5, the coin of each rig and the difficulties. All are read.
-const VERSION: u8 = 5;
+/// version 4, the other coins and their prices; version 5, the coin of each rig and the difficulties; version 6, the
+/// workbenches of the shops. All are read.
+const VERSION: u8 = 6;
 
 struct Typing(Vec<u8>);
 
@@ -147,6 +148,13 @@ pub fn write_text(e: &State) -> String {
         w.u8(c.shop);
         w.u16(c.minutes as u16);
     }
+    for b in &e.benches {
+        match &b.card {
+            Some(p) => w.card(p),
+            None => w.u8(255),
+        }
+        w.u16(b.minutes as u16);
+    }
     let s = checksum(&w.0);
     w.0.extend(s.to_le_bytes());
     w.0.iter().map(|b| format!("{b:02X}")).collect()
@@ -170,7 +178,7 @@ pub fn read_from(text: &[u8]) -> Option<State> {
         return None;
     }
     let number = |v: u64| Some(f64::from_bits(v)).filter(|v| v.is_finite());
-    let mut e = State::new(1);
+    let mut e = State::new(checksum(body) as u64);
     if version < 4 {
         e.coins[BTC] = r.u64()?;
     }
@@ -246,6 +254,17 @@ pub fn read_from(text: &[u8]) -> Option<State> {
             e.repairs.push(c);
         }
     }
+    if version >= 6 {
+        for b in e.benches.iter_mut() {
+            b.card = if r.0.first() == Some(&255) {
+                r.u8();
+                None
+            } else {
+                Some(r.card()?)
+            };
+            b.minutes = r.u16()? as i64;
+        }
+    }
     (r.0.is_empty() && e.rigs.len() <= MAX_RIGS && e.stored.len() <= MAX_STORED && e.repairs.len() <= MAX_REPAIRS).then_some(e)
 }
 
@@ -276,6 +295,7 @@ mod tests {
         e.paid = std::array::from_fn(|i| 1_000.5 * i as f64);
         e.market.online = false;
         e.day_hours = 17;
+        e.benches[1] = Bench { card: None, minutes: 6 * DAY_MINUTES };
         e
     }
 
@@ -295,6 +315,10 @@ mod tests {
         }
         assert_eq!(([0, 1, 2, 3].map(|i| v.rigs[i].coin), v.day_hours), ([0, 4, 5, 6], 17));
         assert_eq!(v.rigs[2].spot, e.rigs[2].spot);
+        for (a, b) in v.benches.iter().zip(&e.benches) {
+            assert_eq!((a.card.map(|c| c.model), a.minutes), (b.card.map(|c| c.model), b.minutes));
+            assert!(a.card.zip(b.card).is_none_or(|(a, b)| (a.state - b.state).abs() < 1e-4));
+        }
         assert_eq!((v.name(2), v.rigs[2].property), ("Ç".repeat(NAME_MAX), 2));
         assert!((v.rigs[0].slots[3].unwrap().state - 0.7).abs() < 0.001);
         assert_eq!((&v.outages, &v.repairs, v.rigs[1].tripped, v.rigs[2].tripped), (&e.outages, &e.repairs, true, false));
@@ -316,7 +340,7 @@ mod tests {
     /// The first three written by the published 0.4.3: the third as it writes, the other two cut to what the first
     /// versions wrote. The fourth, by the published 0.5.0 from the third, with a block halfway.
     #[test]
-    fn saves_from_versions_1_to_4_still_work() {
+    fn saves_from_versions_1_to_5_still_work() {
         for (n, line) in include_str!("../tests/old_saves.txt").lines().enumerate() {
             let e = read_from(line.as_bytes()).unwrap();
             assert_eq!((e.coins, e.paid), ([77_000_000, 0, 0, 0, 0, 0, 0], [0.0; 7]), "version {}", n + 1);
@@ -326,8 +350,10 @@ mod tests {
             assert_eq!((e.name(0).as_str(), e.outages.len(), e.repairs.len()), (name, trouble, trouble));
             assert!(e.market.online && e.market.quotes.iter().all(|q| q.past.len() == WEEK));
             // The rigs go on with bitcoin, on the block they were in, and the coins do not start alike.
-            assert_eq!((e.rigs[0].coin, e.rigs[0].block), (BTC as u8, if n == 3 { 100_000.0 } else { 0.0 }));
+            assert_eq!((e.rigs[0].coin, e.rigs[0].block), (BTC as u8, if n >= 3 { 100_000.0 } else { 0.0 }));
             assert!(mined().all(|c| e.market.quotes[c].difficulty != 1.0));
+            // The shops had no bench before version 6: they all get a card.
+            assert!(e.benches.iter().all(|b| b.card.is_some()));
             // And from here on it is written in today's version.
             let again = read_from(write_text(&e).as_bytes()).unwrap();
             assert_eq!((again.coins, again.rigs[0].block), (e.coins, e.rigs[0].block));

@@ -8,6 +8,8 @@ pub enum Target {
     /// A shop's computer shelf.
     Shelf(usize),
     Rig(usize),
+    /// The card at the back of a shop.
+    Bench(usize),
 }
 
 pub struct Wanted {
@@ -92,6 +94,7 @@ impl Prompts {
 fn key_hash(a: Target) -> u64 {
     match a {
         Target::Shelf(i) => i as u64,
+        Target::Bench(i) => 0x10 + i as u64,
         Target::Rig(i) => 0x20 + i as u64,
     }
 }

@@ -10,6 +10,8 @@ pub const SLOTS: usize = 6;
 pub const MAX_RIGS: usize = 4;
 pub const MAX_STORED: usize = 48;
 pub const MAX_REPAIRS: usize = 24;
+/// The electronics shops, each with a workbench at the back.
+pub const BENCHES: usize = 4;
 pub const DAY_MINUTES: i64 = 1440;
 /// One bitcoin is a hundred million satoshis. Every coin is counted in parts this small, so that no cent gets lost.
 pub const SAT: u64 = 100_000_000;
@@ -83,6 +85,13 @@ impl Card {
     pub fn repair_hours(&self) -> i64 {
         if self.burned() { 24 } else { 2 + (6.0 * (1.0 - self.state)).ceil() as i64 }
     }
+}
+
+/// The workbench at the back of a shop: the card on it or, after someone took it, how long until another arrives.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bench {
+    pub card: Option<Card>,
+    pub minutes: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -279,6 +288,7 @@ pub struct State {
     /// The districts without power right now, and the cards left at the shops.
     pub outages: Vec<Outage>,
     pub repairs: Vec<RepairJob>,
+    pub benches: [Bench; BENCHES],
     /// How often random trouble happens: 1 in the game. It does not go into the save; tests about something else set
     /// it to 0.
     pub bad_luck: f64,
@@ -290,6 +300,20 @@ fn draw(rng: &mut u64) -> f64 {
     *rng ^= *rng << 25;
     *rng ^= *rng >> 27;
     (rng.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// The luck of one bench, apart from the rest: what lies there does not change the prices or the outages to come.
+fn bench_luck(rng: u64, shop: usize) -> u64 {
+    let mut own = (rng ^ (shop as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)) | 1;
+    draw(&mut own);
+    own
+}
+
+/// What a customer left to be looked at: used, and rarely one of the best.
+fn bench_card(luck: &mut u64) -> Card {
+    let (which, worn) = (draw(luck), draw(luck));
+    let model = [0.45, 0.75, 0.93].iter().filter(|limit| which >= **limit).count() as u8;
+    Card { model, state: (0.6 + 0.39 * worn) as f32 }
 }
 
 impl State {
@@ -311,6 +335,7 @@ impl State {
             rng: seed | 1,
             outages: Vec::new(),
             repairs: Vec::new(),
+            benches: std::array::from_fn(|i| Bench { card: Some(bench_card(&mut bench_luck(seed, i))), minutes: 0 }),
             bad_luck: 1.0,
         };
         // A week of prices, so that the chart does not start empty.
@@ -437,6 +462,18 @@ impl State {
         self.stored.len() - before
     }
 
+    /// The player takes the card on the bench of this shop, if there is one and room for it.
+    pub fn take_from_bench(&mut self, shop: usize) -> Option<Card> {
+        if self.stored.len() >= MAX_STORED {
+            return None;
+        }
+        let card = self.benches.get_mut(shop)?.card.take()?;
+        // From three to almost six days until someone leaves another.
+        self.benches[shop].minutes = ((3.0 + 2.9 * draw(&mut bench_luck(self.rng, shop))) * DAY_MINUTES as f64) as i64;
+        self.stored.push(card);
+        Some(card)
+    }
+
     pub fn status(&self, i: usize) -> Status {
         let e = &self.rigs[i];
         if e.spot.is_none() {
@@ -482,6 +519,12 @@ impl State {
             c.minutes = (c.minutes - minutes).max(0);
             if c.minutes == 0 {
                 events.push(Event::RepairReady { model: c.model, shop: c.shop });
+            }
+        }
+        for (i, b) in self.benches.iter_mut().enumerate().filter(|(_, b)| b.card.is_none()) {
+            b.minutes = (b.minutes - minutes).max(0);
+            if b.minutes == 0 {
+                b.card = Some(bench_card(&mut bench_luck(self.rng, i)));
             }
         }
         for i in 0..self.rigs.len() {
@@ -955,6 +998,42 @@ mod tests {
         let only = |v: Vec<Event>| v.into_iter().filter(|a| matches!(a, Event::Blackout { .. })).count();
         let (x, y) = (only(asleep), only(awake));
         assert!(x > 3 && x == y, "{x} e {y}");
+    }
+
+    #[test]
+    fn a_card_taken_from_the_bench_is_yours_and_another_comes_days_later() {
+        let mut e = State { bad_luck: 0.0, ..State::new(7) };
+        let there = e.benches[2].card.expect("every shop starts with a card on the bench");
+        assert_eq!((e.take_from_bench(2), e.stored.clone()), (Some(there), vec![there]));
+        assert_eq!((e.take_from_bench(2), e.stored.len()), (None, 1), "it can only be taken once");
+        assert!(e.benches[0].card.is_some(), "the other shops keep theirs");
+        e.skip_ahead(3 * DAY_MINUTES - 10);
+        assert_eq!(e.benches[2].card, None, "not before three days");
+        e.skip_ahead(3 * DAY_MINUTES + 10);
+        assert!(e.benches[2].card.is_some(), "after six days at the latest");
+    }
+
+    #[test]
+    fn with_no_room_the_card_stays_on_the_bench() {
+        let mut e = State { bad_luck: 0.0, ..State::new(7) };
+        e.stored = vec![Card::new(0); MAX_STORED];
+        let there = e.benches[1];
+        assert_eq!((e.take_from_bench(1), e.benches[1], e.stored.len()), (None, there, MAX_STORED));
+    }
+
+    /// A robbery pays, but it does not replace the shop: most of the cards are the cheap ones, and none is new.
+    #[test]
+    fn the_cards_on_the_benches_are_used_and_mostly_cheap() {
+        let mut count = [0; MODELS.len()];
+        for seed in 1..=1_000 {
+            for b in State::new(seed).benches {
+                let c = b.card.unwrap();
+                assert!((0.6..1.0).contains(&c.state), "{c:?}");
+                count[c.model as usize] += 1;
+            }
+        }
+        assert!(count.is_sorted_by(|a, b| a > b), "{count:?}");
+        assert!((150..450).contains(&count[3]), "the best one is rare: {count:?}");
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 ![BitVice: crypto mining inside GTA VI](docs/images/cover.jpg)
 
-![version 0.5.2](https://img.shields.io/badge/version-0.5.2-f7931a?style=for-the-badge)
+![version 0.6.0](https://img.shields.io/badge/version-0.6.0-f7931a?style=for-the-badge)
 ![GTA VI 1.0.2.1](https://img.shields.io/badge/GTA_VI-1.0.2.1-5b1a73?style=for-the-badge)
 ![VISE 1.0.0 or newer](https://img.shields.io/badge/VISE-1.0.0%2B-5b1a73?style=for-the-badge)
 ![13 languages](https://img.shields.io/badge/languages-13-5b1a73?style=for-the-badge)
@@ -19,6 +19,7 @@ Buy graphics cards, set up mining rigs at home and mine crypto in story mode. Yo
 ## What it does
 
 - **Four 3D graphics cards**, sold from the computer shelf in electronics stores.
+- **One free card at the back of each store**, for whoever goes and takes it.
 - **Up to four rigs**, six slots each, in any house, apartment or garage.
 - **BitVice**, an app inside the in-game phone: coins, charts, rigs and the power bill.
 - **Seven coins to buy and sell**: Bitcoin, Ethereum, Solana, XRP, Dogecoin, Litecoin and Ethereum Classic. [Real prices, livelier](#the-market).
@@ -49,12 +50,12 @@ Offline story mode only.
 ## Install
 
 1. **Close the game** and back up your save folder.
-2. Download `BitVice-0.5.2.zip` from [Releases](https://github.com/pdkomito/bitvice-gta6/releases/latest).
+2. Download `BitVice-0.6.0.zip` from [Releases](https://github.com/pdkomito/bitvice-gta6/releases/latest).
 3. Open your VISE folder, the one with `vise_core.dll`.
 4. Extract the ZIP there and let it merge the `plugins` and `mods` folders. You should have `plugins/bitvice.asi` and eight `bitvice_card_*` files in `mods/stream/addon`.
 5. Start the game and load a save.
 
-**Did it work?** `vise.log`, in the same folder, has the line `bitvice: version 0.5.2 loaded`, and the BitVice app is on the phone.
+**Did it work?** `vise.log`, in the same folder, has the line `bitvice: version 0.6.0 loaded`, and the BitVice app is on the phone.
 
 Coming from 0.4.1? Read [Update and remove](#update-and-remove) first.
 
@@ -89,6 +90,12 @@ Card prices follow the market, up to 20% above or below the table: when mining p
 <td><img src="docs/images/rig-cards.jpg" alt="The cards inside a rig"></td>
 </tr>
 </table>
+
+### A card for free
+
+Each of the four stores keeps a graphics card in its backroom, on a workbench or on a server. Walk in, get close and take it as you would take anything else in the game: the card goes to your stored ones, ready for a rig. Another one shows up three to six game days later.
+
+The mod adds no crime and no wanted level of its own: what the store and the police do about it is up to the game.
 
 ### The market
 

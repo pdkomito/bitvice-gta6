@@ -20,6 +20,7 @@ pub mod keys;
 pub mod language;
 pub mod screen;
 pub mod glass;
+pub mod gesture;
 
 use game::Mod;
 use bridge::{Handle, PluginInfo, Host, Bridge, View};

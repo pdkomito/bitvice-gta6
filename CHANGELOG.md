@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.0
+
+- **A graphics card at the back of each store**, in 3D, for whoever goes and takes it, with the game's own gesture. It joins your stored cards, and another one shows up three to six game days later.
+- If the game refuses a payment, what was not paid for leaves the save right away.
+- The notices on the phone fit in the two lines the game shows, in every language: the end of some of them was cut.
+- A save made by 0.6.0 does not open in older versions.
+
 ## 0.5.2
 
 - **BitVice now listens to the game's own controller actions**, so it should work with any controller the game accepts, PlayStation ones included. With some of them the app opened, but Back did not return to the phone.

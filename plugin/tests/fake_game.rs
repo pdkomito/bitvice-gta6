@@ -3,7 +3,7 @@
 //! bring everything down.
 
 use bitvice::game::Mod;
-use bitvice::props::CARDS;
+use bitvice::props::{CARDS, SERVER};
 use bitvice::bridge::*;
 use bitvice::keys::{menu_actions, Pad};
 use bitvice::glass::Route;
@@ -20,10 +20,14 @@ struct Object {
     model: u64,
     pos: V3,
     heading: f32,
+    /// Lying down, in radians: zero for what stands.
+    tilt: f32,
     frozen: bool,
     interior: i32,
     /// Deleted, it can still be found for a few frames.
     vanishes_at: i32,
+    /// In the player's hand: it goes where the player goes.
+    held: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -224,6 +228,12 @@ struct Game {
     log_text: Vec<String>,
     disabled: usize,
     errors: Vec<String>,
+    /// The sets of animations the mod asked for, with the frame of the request, and the clips it played on the player.
+    anims: HashMap<u32, i32>,
+    anim_requests: u32,
+    /// The game never loads an animation.
+    no_anims: bool,
+    played: Vec<(i32, u32, u32)>,
 }
 
 thread_local! {
@@ -281,6 +291,9 @@ const FLOOR: u64 = 0x9CE6_1954_D5D6_3565;
 const EXISTS: u64 = 0xF848_F103_C6D3_7271;
 const FIND: u64 = 0xB6C9_BC96_1EBC_05DD;
 const CREATE: u64 = 0x5649_5345_4352_4F31;
+const REQUEST_ANIMS: u64 = 0xCDE0_6B4B_579D_5D52;
+const HAS_ANIMS: u64 = 0xFF64_BF35_D800_9017;
+const REMOVE_ANIMS: u64 = 0xAC5C_C2B9_B89C_EBAF;
 const INTERIOR_AT: u64 = 0xA3B9_6F8F_322C_9361;
 const PHONE_MODEL: u64 = 0x27FF_07A6_69B1_98F4;
 const OPEN: u32 = 0xE15D_E0A1;
@@ -470,8 +483,19 @@ impl Game {
             0x91D0_AAF8_3DCF_226A => r[0] = self.heading.to_bits() as u64,
             0xBA3B_9AE4_30D4_63F9 => {
                 pending(3);
+                if a[0] == PLAYER {
+                    self.heading = f32::from_bits(a[2] as u32);
+                } else if let Some(o) = self.object(a[0], "rotation") {
+                    (o.heading, o.tilt) = (f32::from_bits(a[2] as u32), 0.0);
+                }
+            }
+            0x0121_BBE1_6337_CEB2 => {
+                pending(6);
+                if a[4] != 2 {
+                    self.errors.push(format!("rotation in order {}", a[4]));
+                }
                 if let Some(o) = self.object(a[0], "rotation") {
-                    o.heading = f32::from_bits(a[2] as u32);
+                    [o.tilt, _, o.heading] = v3(a[2], a[3]);
                 }
             }
             0x53E2_5C7A_DC65_CCAE => {
@@ -560,6 +584,56 @@ impl Game {
                     .min_by(|x, y| distance(x.pos, pos).total_cmp(&distance(y.pos, pos)));
                 if let (Some(o), 1) = (near, a[5]) {
                     r[0] = o.id;
+                }
+            }
+            REQUEST_ANIMS | HAS_ANIMS | REMOVE_ANIMS => {
+                pending(1);
+                let (which, now) = (a[0] as u32, self.frame);
+                match h {
+                    REQUEST_ANIMS => {
+                        // Asked again and again, the real one never finished loading it.
+                        self.anim_requests += 1;
+                        self.anims.insert(which, now);
+                    }
+                    REMOVE_ANIMS => {
+                        self.anims.remove(&which);
+                    }
+                    _ => r[0] = (!self.no_anims && self.anims.get(&which).is_some_and(|t| now - t > 30)) as u64,
+                }
+            }
+            0xB818_030E_885E_113A => {
+                pending(3);
+                let of = |k: u64| unsafe { *((a[2] + k) as *const u32) };
+                let (set, clip) = (of(0x08), of(0x0C));
+                if a[0] != PLAYER || !self.anims.contains_key(&set) || self.no_anims {
+                    self.errors.push("played what is not loaded".into());
+                }
+                // Speed and weight of one, the whole clip, and the blend-in of the clip itself.
+                if [0x14, 0x18, 0x28, 0x50].map(of) != [1.0f32.to_bits(), 1.0f32.to_bits(), u32::MAX, (-1.0f32).to_bits()] {
+                    self.errors.push("a clip that would not play".into());
+                }
+                self.played.push((self.frame, set, clip));
+            }
+            0x41A5_51CE_C0BD_72F7 => {
+                pending(3);
+                r[0] = if a[2] as u32 == joaat("PH_R_Hand") { 71 } else { u32::MAX as u64 };
+            }
+            0x54F8_6920_9464_42C7 => {
+                pending(14);
+                if a[2] != PLAYER || a[4] != 71 || a[13] != 2 {
+                    self.errors.push(format!("attached to {} at bone {}, in order {}", a[2], a[4], a[13]));
+                }
+                if self.object(a[0], "attach").is_some_and(|o| o.frozen) {
+                    self.errors.push("attached while frozen in place".into());
+                }
+                if let Some(o) = self.object(a[0], "attach") {
+                    o.held = true;
+                }
+            }
+            0x4071_352C_9B32_1629 => {
+                pending(4);
+                if let Some(o) = self.object(a[0], "detach") {
+                    o.held = false;
                 }
             }
             0x78DD_3D9C_6CE6_EBD9 => {
@@ -873,10 +947,13 @@ impl Game {
         self.open_at.retain(|t| *t > q);
         for (_, model, pos) in self.incoming.iter().filter(|v| v.0 <= q) {
             self.next += 1;
-            self.objects.push(Object { id: self.next + 1000, model: *model, pos: [pos[0] + 0.03, pos[1], pos[2] - 0.05], heading: 0.0, frozen: false, interior: 0, vanishes_at: i32::MAX });
+            self.objects.push(Object { id: self.next + 1000, model: *model, pos: [pos[0] + 0.03, pos[1], pos[2] - 0.05], heading: 0.0, tilt: 0.0, frozen: false, interior: 0, vanishes_at: i32::MAX, held: false });
         }
         self.incoming.retain(|v| v.0 > q);
         self.objects.retain(|o| o.vanishes_at > q);
+        if let Some(p) = self.player {
+            self.objects.iter_mut().filter(|o| o.held).for_each(|o| o.pos = [p[0] + 0.3, p[1], p[2] + 0.2]);
+        }
         self.wallet += self.bills.iter().filter(|c| c.0 <= q).map(|c| c.1).sum::<i64>();
         self.bills.retain(|c| c.0 > q);
         self.bank -= self.debits.iter().filter(|c| c.0 <= q).map(|c| c.1).sum::<i64>();
@@ -1244,7 +1321,7 @@ impl Session {
             wallet: 200_000, bank: 0, debits: vec![], no_buckme: false, bills: vec![], refuse_bill: false, refuse_objects: false, lag: 7, dots: vec![], icons: vec![], on_map: [0; 2], map_refuses: 0, images: HashMap::new(), contents: HashMap::new(),
             worst_loose: 0, saves: HashMap::new(), save_reads: vec![], save_takes: 0, read_in: HashSet::new(), failed_name: "", generation: 1, present: 0, phone: false, launched: false, app: 0,
             highlight: APP, known: APP, says_late: false, grids: 0, unlocked: 0, known_before: APP, selectable: true, fills: 0, others_opened: 0, off: vec![], kept: vec![], blocked: false, arrows: [false; 4],
-            point: false, about: 0, locks: HashMap::new(), events: vec![], log_text: vec![], disabled: 0, errors: vec![],
+            point: false, about: 0, locks: HashMap::new(), events: vec![], log_text: vec![], disabled: 0, errors: vec![], anims: HashMap::new(), anim_requests: 0, no_anims: false, played: vec![],
             manner: Style { no_object: false, model: PHONE_MODEL, lowers: 1, lock_leaks: false, lookup: 0, other_thing: false, arrives: 0, screen: MOD_SCREEN, in_3d: false, arrows_leak: false, families: 7, late_notice: false },
             opened_since: None, closed_at: None, is_lost: false, hidden_until: 0, screenless_until: 0, heavy_calls: vec![], no_pad: vec![], sluggish: None,
             rooms: vec![(555, 0x6F88_FAD2_9161_0126, GARAGE, 11.0), (77, 0x7777, SHOP, 9.0), (88, 0x8888, ACPC, 9.0), (666, 0x6666, HOUSE, 8.0), (321, 0x3210, FORBIDDEN, 8.0)],
@@ -1649,8 +1726,38 @@ fn the_mod_speaks_the_language_of_the_game_and_changes_with_it() {
     p.page(1, Screen::ShopRigs);
     p.key(ENTER);
     p.seconds(3.0);
-    assert!(p.of_bitvice().contains(&"Estação 2 adquirida. Numa casa ou garagem, abra o BitVice e escolha Colocar aqui."), "{:?}", p.game.events);
+    assert!(p.of_bitvice().contains(&"Estação 2 é sua. Ponha em casa pelo BitVice."), "{:?}", p.game.events);
     p.correct();
+}
+
+/// The game saves by itself less than a second after money changes hands: what was paid for, given back or taken has to
+/// be with VISE by then, or the money goes into the save without it.
+#[test]
+fn what_changes_hands_is_in_the_save_at_once() {
+    let saved = |p: &Session| bitvice_core::storage::read_from(p.game.saves.values().next().unwrap()).unwrap().stored.len();
+    let mut p = Session::new();
+    p.seconds(6.0);
+    p.go(SHOP, 77);
+    p.see_the_cards();
+    p.key(ENTER);
+    assert_eq!((p.e().stored.len(), saved(&p)), (1, 1), "bought");
+    p.seconds(6.0);
+    p.game.refuse_bill = true;
+    p.key(ENTER);
+    assert_eq!((p.e().stored.len(), saved(&p)), (2, 2), "the game has not answered yet");
+    for _ in 0..90 {
+        p.frames(1);
+        assert_eq!(p.e().stored.len(), saved(&p), "the payment was refused and the card stayed in the save");
+    }
+    assert_eq!(saved(&p), 1);
+    // The data also goes to VISE every five seconds: at any point of that round, not only when it happens to be due.
+    for later in 0..5 {
+        let mut p = at_the_bench(2);
+        p.seconds(later as f32);
+        let card = p.e().benches[2].card.unwrap();
+        p.press_prompt(MODELS[card.model as usize].name);
+        assert_eq!((p.e().stored.len(), saved(&p)), (1, 1), "taken from the back of the shop, {later} s later");
+    }
 }
 
 #[test]
@@ -1693,7 +1800,7 @@ fn money_the_game_does_not_take_undoes_the_purchase() {
     p.correct();
 }
 
-const FIRST: &str = "Rig 1 purchased. In a home or garage, open BitVice and choose Place here.";
+const FIRST: &str = "Rig 1 is yours. Place it at home, in BitVice.";
 
 #[test]
 fn buying_a_rig_says_once_what_to_do_with_it() {
@@ -1880,7 +1987,7 @@ fn a_rig_in_a_forbidden_place_goes_back_in_its_box_with_the_cards() {
         }
     }
     assert!(p.e().rigs[1].spot.is_some() && p.e().rigs[2].spot.is_some());
-    assert_eq!(p.of_bitvice(), ["Rig 1 went back to its box. Homes and garages only."]);
+    assert_eq!(p.of_bitvice(), ["Rig 1 is back in its box. Homes and garages only."]);
     p.correct();
 }
 
@@ -1982,7 +2089,7 @@ fn renaming_on_the_real_keyboard() {
     // The notices call it by its name.
     p.m.state_mut().unwrap().rigs[0].slots = [Some(Card { model: 0, state: 0.0001 }), None, None, None, None, None];
     p.pass_hours(6);
-    assert!(p.game.events.iter().any(|a| a.1 == "Attic of Vó ZE: Gecko 4G stopped working. An electronics shop can repair it."), "{:?}", p.game.events);
+    assert!(p.game.events.iter().any(|a| a.1 == "Attic of Vó ZE: Gecko 4G. A shop can repair it."), "{:?}", p.game.events);
     p.correct();
 }
 
@@ -2058,7 +2165,7 @@ fn the_breaker_trips_is_reset_at_the_rig_and_the_burned_card_goes_to_the_shop() 
     p.game.minutes += 10;
     p.seconds(1.0);
     assert_eq!(p.e().status(0), Status::Breaker);
-    assert_eq!(p.game.events.last().unwrap(), &("Breaker tripped".to_string(), "Rig 1: too much load for the district. Remove cards and reset it at the rig.".to_string()));
+    assert_eq!(p.game.events.last().unwrap(), &("Breaker tripped".to_string(), "Rig 1: too much load. Remove cards and reset it.".to_string()));
     assert_eq!(p.log_text("breaker of rig 1 tripped: 1800 of 1200 W"), 1, "{:#?}", p.game.log_text);
     p.pass_hours(5);
     assert_eq!(p.log_text("breaker of rig"), 1, "notifies only once");
@@ -2096,7 +2203,7 @@ fn the_breaker_trips_is_reset_at_the_rig_and_the_burned_card_goes_to_the_shop() 
     p.pass_hours(23);
     assert!(!p.game.events.iter().any(|a| a.0 == "Repair done"));
     p.pass_hours(2);
-    assert!(p.game.events.contains(&("Repair done".into(), "Marlin Ti 24G is waiting for you at Electric Boulevard.".into())), "{:?}", p.game.events);
+    assert!(p.game.events.contains(&("Repair done".into(), "Marlin Ti 24G: pick it up at Electric Boulevard.".into())), "{:?}", p.game.events);
     // The cursor already starts on "Collect cards", the only one that can be chosen.
     on_repair_tab(&mut p);
     p.key(ENTER);
@@ -2117,7 +2224,7 @@ fn an_outage_notifies_when_it_starts_and_when_it_ends() {
     p.m.state_mut().unwrap().bad_luck = 0.0;
     assert_eq!(p.e().status(0), Status::Blackout);
     let outage = p.game.events.iter().find(|a| a.0 == "Power outage").expect("no notice");
-    assert!(outage.1.starts_with("Port Gellhorn has no power. Expected back in "), "{outage:?}");
+    assert!(outage.1.starts_with("Port Gellhorn has no power. Back in "), "{outage:?}");
     // The phone shows the power of the district the player is in.
     p.open_on_phone();
     assert_eq!(p.m.here(), Some("Port Gellhorn"));
@@ -3302,7 +3409,7 @@ fn make_chaos(seed: u64, frames: usize, in_3d: bool) {
     let places = [(GARAGE, 555), (STREET, 0), (SHOP, 77), ([-6640.0, 3660.0, 5.0], 0), (ACPC, 88)];
     let mut seen = [0usize; 9];
     let mut paths = [0usize; 2];
-    let mut on_street = 0;
+    let (mut on_street, mut taken) = (0, 0);
     let keys = [ENTER, ENTER, ENTER, BACK, BOTTOM, TOP, TAB, 0x51, 0x25, 0x27, 0x20, 0x46, 0x41, 0xDE];
     let buttons = [A, A, A, B, D_PAD[0], D_PAD[1], D_PAD[2], D_PAD[3], 0x0100, RB, 0x4000, 0x8000];
     for q in 0..frames {
@@ -3422,6 +3529,18 @@ fn make_chaos(seed: u64, frames: usize, in_3d: bool) {
                 }
                 (0..chance(9)).for_each(|_| p.key([0x41, 0xBA, 0xDE, 0x20, 0x31, BACK][chance(6) as usize]));
             }
+            // On purpose: the card at the back of a shop, and whatever comes next while it leaves.
+            156..=158 if in_3d && p.m.screen().is_none() && !p.m.is_moving() && !p.m.is_lowering() && p.m.state().is_some() => {
+                let_go();
+                p.put_phone_away();
+                let (pos, inside) = [(SHOP, 77), (ACPC, 88)][chance(2) as usize];
+                p.go(pos, inside);
+                p.frames(chance(200) as usize);
+                if let Some(b) = p.game.dots.iter_mut().find(|b| MODELS.iter().any(|m| m.name == b.text)) {
+                    b.complete = true;
+                    taken += 1;
+                }
+            }
             126..=128 if p.m.screen().is_none() && !p.m.is_moving() && p.m.state().is_some() => {
                 // On purpose: the nearest rig changes place, or goes back to its box.
                 let_go();
@@ -3467,7 +3586,7 @@ fn make_chaos(seed: u64, frames: usize, in_3d: bool) {
             p.game.frame - p.game.hidden_until, p.game.manner, p.game.log_text.iter().rev().take(8).collect::<Vec<_>>());
     }
     assert!(seen[3] > 0 && seen[5] > 0, "seed {seed}: did not go through everything {seen:?}");
-    println!("seed {seed}: frames in the shop, rig, phone, moving, props, putting away, writing, cards in repair and with trouble {seen:?}; glass {paths:?}; {} deleted; {:.1} s", p.game.erased_count.len(), start.elapsed().as_secs_f32());
+    println!("seed {seed}: frames in the shop, rig, phone, moving, props, putting away, writing, cards in repair and with trouble {seen:?}; glass {paths:?}; {taken} taken from a shop; {} deleted; {:.1} s", p.game.erased_count.len(), start.elapsed().as_secs_f32());
     // In the end, standing still in the garage, what is seen is exactly what is owned.
     let_go();
     (p.game.refuse_bill, p.game.refuse_objects, p.game.phone, p.game.in_front) = (false, false, false, true);
@@ -4476,6 +4595,267 @@ fn one_prompt_per_shop_and_only_at_the_shelf() {
         assert_eq!((p.m.screen(), p.log_text(&format!("shop open: {name}"))), (Some(Screen::Shop(SHOPS.iter().position(|l| *l == name).unwrap() as u8)), 1));
         p.correct();
     }
+}
+
+// The workbenches of the shops -------------------------------------------------------------------------------------------
+
+/// Where the player stands at the back of each shop, and the middle of the card there. Math done separately with the
+/// origin and the degrees of the map.
+const BENCHES: [(&str, V3, V3); 4] = [
+    ("Electric Boulevard", [-389.4616, 1568.0722, 3.108], [-390.0661, 1568.1152, 3.045]),
+    ("Super Friki Inc.", [-1256.6122, 283.3375, 1.0], [-1256.5201, 282.8155, 1.0644]),
+    ("ACPC", [1780.6208, 902.8781, 4.2132], [1780.6437, 903.1873, 4.1502]),
+    ("Simply Sound", [-855.656, 109.8422, 3.0], [-855.656, 109.2422, 3.07]),
+];
+
+fn cards_in_sight(p: &Session) -> Vec<&Object> {
+    p.game.objects.iter().filter(|o| CARDS.iter().any(|m| mm3_64(m) == o.model)).collect()
+}
+
+/// In the backroom of a shop, with the models of the cards in the game.
+fn at_the_bench(shop: usize) -> Session {
+    let mut p = Session::new();
+    p.game.manner.in_3d = true;
+    p.seconds(1.0);
+    p.go(BENCHES[shop].1, 77);
+    p.seconds(14.0);
+    p
+}
+
+#[test]
+fn a_card_lies_on_the_workbench_of_each_shop() {
+    for (shop, (name, player, middle)) in BENCHES.into_iter().enumerate() {
+        let mut p = at_the_bench(shop);
+        let card = p.e().benches[shop].card.unwrap();
+        let v = cards_in_sight(&p);
+        assert_eq!(v.len(), 1, "{name}: {:?}", p.game.objects);
+        assert_eq!(v[0].model, mm3_64(CARDS[card.model as usize]), "{name}");
+        // Lying on its back, 37 cm long, with the fans up; the origin is one of the tips.
+        assert!((v[0].tilt + std::f32::consts::FRAC_PI_2).abs() < 0.01 && v[0].frozen && v[0].interior == 77, "{name}: {:?}", v[0]);
+        let (s, c) = v[0].heading.sin_cos();
+        let found = [v[0].pos[0] - s * 0.185, v[0].pos[1] + c * 0.185, v[0].pos[2]];
+        assert!(distance(found, middle) < 0.02, "{name}: the middle of the card is at {found:?}");
+        // Where there is no free table, the server of the mod holds it.
+        assert_eq!(p.game.objects.len() - 1, [0, 1, 0, 1][shop], "{name}: {:?}", p.game.objects);
+        // The prompt has the name of the card, within reach of who stands there.
+        let dot = p.game.dots.iter().find(|b| b.text == MODELS[card.model as usize].name).unwrap_or_else(|| panic!("{name}: {:?}", p.game.dots));
+        assert!(distance(dot.pos, middle) < 0.2 && distance(dot.pos, player) < 1.6, "{name}: {dot:?}");
+        p.correct();
+    }
+}
+
+#[test]
+fn the_card_of_the_workbench_goes_to_the_stored_ones_and_another_comes_days_later() {
+    let mut p = at_the_bench(2);
+    let card = p.e().benches[2].card.unwrap();
+    p.press_prompt(MODELS[card.model as usize].name);
+    p.seconds(5.0);
+    assert_eq!((p.m.screen(), p.e().stored.clone(), p.e().benches[2].card), (None, vec![card], None));
+    assert_eq!((cards_in_sight(&p).len(), p.game.dots.iter().filter(|b| b.text != "GRAPHICS CARDS").count()), (0, 0), "{:?}", p.game.dots);
+    assert_eq!(p.game.events.iter().filter(|a| a.0 == MODELS[card.model as usize].name).count(), 1, "{:?}", p.game.events);
+    // It costs nothing and it is in the save.
+    assert_eq!((p.game.wallet, p.game.bank), (200_000, 0));
+    p.seconds(6.0);
+    let saved = bitvice_core::storage::read_from(p.game.saves.values().next().unwrap()).unwrap();
+    assert_eq!((saved.stored.iter().map(|c| c.model).collect::<Vec<_>>(), saved.benches[2]), (vec![card.model], p.e().benches[2]));
+    // The time passes with the player anywhere; back there, another card.
+    let days = p.e().benches[2].minutes;
+    p.go(GARAGE, 555);
+    p.pass_hours(days / 60 + 1);
+    let new = p.e().benches[2].card.expect("no card came");
+    p.go(BENCHES[2].1, 77);
+    p.seconds(8.0);
+    assert_eq!(cards_in_sight(&p).iter().map(|o| o.model).collect::<Vec<_>>(), [mm3_64(CARDS[new.model as usize])]);
+    p.correct();
+}
+
+/// The game shows the key of a prompt from almost two meters, and the hand of the gesture reaches less than one: from
+/// farther than that, the card would fly to it.
+#[test]
+fn the_prompt_of_the_card_comes_within_reach_of_the_hand() {
+    let [x, y, z] = BENCHES[3].2;
+    for (away, offered) in [(1.7, false), (1.2, false), (0.8, true), (0.5, true), (1.2, false)] {
+        let mut p = at_the_bench(3);
+        p.go([x, y + away, z], 77);
+        p.seconds(1.0);
+        assert_eq!(cards_in_sight(&p).len(), 1, "{away} m");
+        assert_eq!(p.game.dots.iter().any(|b| b.text != "GRAPHICS CARDS"), offered, "{away} m: {:?}", p.game.dots);
+        p.correct();
+    }
+}
+
+#[test]
+fn with_no_room_left_the_card_stays_on_the_workbench() {
+    let mut p = at_the_bench(0);
+    p.m.state_mut().unwrap().stored = vec![Card::new(0); bitvice_core::economy::MAX_STORED];
+    let card = p.e().benches[0].card.unwrap();
+    p.press_prompt(MODELS[card.model as usize].name);
+    p.seconds(1.0);
+    assert_eq!((p.e().benches[0].card, cards_in_sight(&p).len()), (Some(card), 1));
+    assert_eq!(p.game.events.iter().filter(|a| a.1 == "No room to store more cards").count(), 1, "{:?}", p.game.events);
+    p.correct();
+}
+
+/// The game's own gesture of taking something small in a robbery: the card stays on the table until the hand gets there,
+/// goes with the hand and leaves when it is put away. Only then comes the notice.
+#[test]
+fn the_player_takes_the_card_with_the_gesture_of_the_game() {
+    let mut p = at_the_bench(2);
+    let card = p.e().benches[2].card.unwrap();
+    let name = MODELS[card.model as usize].name;
+    p.press_prompt(name);
+    assert_eq!(p.game.played.len(), 1);
+    assert_eq!((p.e().stored.clone(), p.e().benches[2].card), (vec![card], None), "it is already the player's");
+    let seen = |p: &Session| cards_in_sight(p).iter().map(|o| (o.held, distance(o.pos, BENCHES[2].2) < 0.3)).collect::<Vec<_>>();
+    assert_eq!(seen(&p), [(false, true)], "it left the table before the hand got there");
+    // Nothing else to press meanwhile: the shelf is a few steps away.
+    assert!(p.game.dots.is_empty(), "{:?}", p.game.dots);
+    let (mut in_hand, mut notice) = (0, None);
+    for _ in 0..150 {
+        p.frames(1);
+        let v = seen(&p);
+        assert!(v.len() <= 1, "{v:?}");
+        in_hand += v.iter().filter(|o| o.0).count();
+        if notice.is_none() && p.game.events.iter().any(|a| a.0 == name) {
+            notice = Some(v.iter().any(|o| o.0));
+        }
+    }
+    assert!(in_hand > 10, "{in_hand} frames in the hand");
+    assert_eq!((notice, seen(&p).len(), p.game.played.len()), (Some(false), 0, 1));
+    assert_eq!(p.game.events.iter().filter(|a| a.0 == name).count(), 1, "{:?}", p.game.events);
+    p.correct();
+}
+
+/// The hand of the gesture goes straight ahead: whoever looks elsewhere turns to the card first, at the pace of a person.
+#[test]
+fn the_player_turns_to_the_card_before_taking_it() {
+    use std::f32::consts::{PI, TAU};
+    let ([px, py, _], [cx, cy, _]) = (BENCHES[2].1, BENCHES[2].2);
+    let to_card = (px - cx).atan2(cy - py);
+    let turn = |a: f32, b: f32| ((a - b + PI).rem_euclid(TAU) - PI).abs();
+    for turned in [0.0, 0.4, -0.4, -1.4, 1.4, 3.1, 6.0] {
+        let mut p = at_the_bench(2);
+        p.game.heading = to_card + turned;
+        let card = p.e().benches[2].card.unwrap();
+        p.press_prompt(MODELS[card.model as usize].name);
+        if turned == 3.1 {
+            // The game stutters right at the beginning: the turn does not make up for it at once.
+            p.m.update(0.4);
+        }
+        let mut in_hand = 0;
+        for _ in 0..90 {
+            let (before, played) = (p.game.heading, p.game.played.len());
+            p.frames(1);
+            assert!(turn(p.game.heading, before) < 0.31, "turned {turned}: it spun");
+            if played == 0 && p.game.played.len() == 1 {
+                assert!(turn(p.game.heading, to_card) < 0.5, "turned {turned}: the hand went elsewhere");
+            }
+            if cards_in_sight(&p).iter().any(|o| o.held) {
+                in_hand += 1;
+                // With the card in the hand, the player looks wherever they want again.
+                let wanted = if in_hand > 3 { to_card + 1.0 } else { to_card };
+                assert!(turn(p.game.heading, wanted) < 0.02, "turned {turned}: {} left", turn(p.game.heading, wanted));
+                if in_hand == 3 {
+                    p.game.heading = to_card + 1.0;
+                }
+            }
+        }
+        assert!(in_hand > 10, "turned {turned}: {in_hand} frames in the hand");
+        assert_eq!(p.game.played.iter().map(|x| x.2).collect::<Vec<_>>(), [joaat("rf_base")], "turned {turned}");
+        p.seconds(3.0);
+        assert_eq!(cards_in_sight(&p).len(), 0);
+        // From here on the player looks wherever they want.
+        p.game.heading = to_card + 2.0;
+        p.seconds(1.0);
+        assert_eq!(p.game.heading, to_card + 2.0);
+        p.correct();
+    }
+}
+
+#[test]
+fn without_the_animation_the_card_is_taken_all_the_same() {
+    let mut p = Session::new();
+    (p.game.manner.in_3d, p.game.no_anims) = (true, true);
+    p.seconds(1.0);
+    p.go(BENCHES[2].1, 77);
+    p.seconds(14.0);
+    let card = p.e().benches[2].card.unwrap();
+    p.press_prompt(MODELS[card.model as usize].name);
+    p.seconds(1.0);
+    assert_eq!((p.game.played.len(), p.e().stored.clone(), cards_in_sight(&p).len()), (0, vec![card], 0));
+    assert_eq!(p.game.events.iter().filter(|a| a.0 == MODELS[card.model as usize].name).count(), 1);
+    p.correct();
+}
+
+/// Loaded another game, or carried away by the story, with the card in the hand: nothing stays in the hand.
+#[test]
+fn nothing_stays_in_the_hand() {
+    for loads in [true, false] {
+        let mut p = at_the_bench(2);
+        let card = p.e().benches[2].card.unwrap();
+        p.press_prompt(MODELS[card.model as usize].name);
+        for _ in 0..90 {
+            if cards_in_sight(&p).iter().any(|o| o.held) {
+                break;
+            }
+            p.frames(1);
+        }
+        assert!(cards_in_sight(&p).iter().any(|o| o.held), "it never got to the hand");
+        if loads {
+            p.game.generation += 1;
+            p.game.saves.clear();
+        }
+        p.go(STREET, 0);
+        p.seconds(5.0);
+        assert_eq!(p.game.objects.len(), 0, "{:?}", p.game.objects);
+        assert_eq!(p.game.events.iter().filter(|a| a.0 == MODELS[card.model as usize].name).count(), !loads as usize, "{:?}", p.game.events);
+        p.correct();
+    }
+}
+
+/// The set of animations is only in the memory of the game while there is a card to take.
+#[test]
+fn the_animations_are_given_back_to_the_game() {
+    let mut p = at_the_bench(2);
+    assert_eq!((p.game.anims.len(), p.game.anim_requests), (1, 1));
+    p.go(STREET, 0);
+    p.seconds(2.0);
+    assert_eq!(p.game.anims.len(), 0);
+    p.correct();
+}
+
+/// What holds the card belongs to the room: it does not vanish in front of whoever took it.
+#[test]
+fn the_server_stays_when_the_card_is_taken() {
+    let mut p = at_the_bench(3);
+    let servers = |p: &Session| p.game.objects.iter().filter(|o| o.model == mm3_64(SERVER)).count();
+    assert_eq!(servers(&p), 1);
+    let card = p.e().benches[3].card.unwrap();
+    p.press_prompt(MODELS[card.model as usize].name);
+    for _ in 0..200 {
+        p.frames(1);
+        assert_eq!(servers(&p), 1);
+    }
+    assert_eq!(cards_in_sight(&p).len(), 0);
+    p.correct();
+}
+
+/// Nothing to see, nothing to take: without vise-vfs, from the street or from the next building.
+#[test]
+fn the_card_of_the_workbench_is_only_there_for_someone_inside_the_shop() {
+    let mut p = at_the_bench(3);
+    assert_eq!((cards_in_sight(&p).len(), p.game.dots.len()), (1, 2));
+    // On the street, in front of the shop.
+    p.go([-857.4, 96.0, 3.0], 0);
+    p.seconds(3.0);
+    assert_eq!((p.game.objects.len(), p.game.dots.iter().filter(|b| b.text != "GRAPHICS CARDS").count()), (0, 0), "{:?}", p.game.dots);
+    p.correct();
+    let mut without = Session::new();
+    without.seconds(1.0);
+    without.go(BENCHES[3].1, 77);
+    without.seconds(14.0);
+    assert_eq!((without.game.objects.len(), without.game.dots.len()), (0, 1), "{:?}", without.game.dots);
+    without.correct();
 }
 
 // The market -------------------------------------------------------------------------------------------------------------
